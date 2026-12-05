@@ -1411,6 +1411,39 @@ public class TimesheetProjectRepository : ITimesheetProjectRepository
             .ThenByDescending(attendance => attendance.AttendanceId)
             .FirstOrDefaultAsync(cancellationToken);
 
+    public async Task<bool> SelfieAttendanceExistsForDayAsync(
+        int userId,
+        int projectId,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default) =>
+        await _db.TimesheetUserSelfieAttendance
+            .AsNoTracking()
+            .AnyAsync(
+                attendance => attendance.UserId == userId
+                              && attendance.ProjectId == projectId
+                              && attendance.CheckInDateTimeUtc >= fromUtc
+                              && attendance.CheckInDateTimeUtc < toUtc,
+                cancellationToken);
+
+    public async Task<bool> ProjectTimeLogExistsForDateAsync(
+        int userId,
+        int projectId,
+        DateTime logDate,
+        CancellationToken cancellationToken = default)
+    {
+        // The query filter drops deleted entries, so a removed entry does not count.
+        var date = logDate.Date;
+
+        return await _db.TimesheetProjectTimeLog
+            .AsNoTracking()
+            .AnyAsync(
+                timeLog => timeLog.UserId == userId
+                           && timeLog.ProjectId == projectId
+                           && timeLog.LogDate == date,
+                cancellationToken);
+    }
+
     public async Task<TimesheetUserSelfieAttendance> SaveSelfieAttendanceAsync(
         TimesheetUserSelfieAttendance attendance,
         TimesheetProjectTimeLog? timeLog,

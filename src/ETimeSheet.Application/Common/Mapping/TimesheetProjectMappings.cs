@@ -638,13 +638,16 @@ internal static class TimesheetProjectMappings
         this TimesheetUserProjectDetailsMobileDetail assignment,
         DateTime? day,
         TimesheetUserProjectDetailsMobileDetail? session,
-        int hours) => new()
+        int hours,
+        TimeZoneInfo? zone) => new()
     {
         ProjectId = assignment.ProjectId,
         ProjectName = assignment.ProjectName,
         CheckInDateTimeUtc = session?.CheckInDateTimeUtc,
+        CheckInDateTime = session?.CheckInDateTimeUtc is { } checkIn ? EmployeeClock.At(checkIn, zone).Now : null,
         CheckInSelfiePath = session?.CheckInSelfiePath,
         CheckOutDateTimeUtc = session?.CheckOutDateTimeUtc,
+        CheckOutDateTime = session?.CheckOutDateTimeUtc is { } checkOut ? EmployeeClock.At(checkOut, zone).Now : null,
         CheckOutSelfiePath = session?.CheckOutSelfiePath,
         TimeLogDate = day,
         TimeLogHours = hours,

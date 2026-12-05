@@ -1062,6 +1062,29 @@ public interface ITimesheetProjectRepository
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Whether this user has any selfie attendance session on this project -
+    /// open or already checked out - checked in from
+    /// <paramref name="fromUtc"/> (inclusive) to <paramref name="toUtc"/>
+    /// (exclusive): the user's local day, in UTC.
+    /// </summary>
+    Task<bool> SelfieAttendanceExistsForDayAsync(
+        int userId,
+        int projectId,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Whether this user already has a live (not deleted) time log entry on
+    /// this project for <paramref name="logDate"/>.
+    /// </summary>
+    Task<bool> ProjectTimeLogExistsForDateAsync(
+        int userId,
+        int projectId,
+        DateTime logDate,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Saves a selfie attendance session - adding it when it is new - and, on
     /// a check-out, adds <paramref name="timeLog"/> with it, in one save: the
     /// session is never closed without its time log, nor the time logged

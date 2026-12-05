@@ -3604,11 +3604,23 @@ public class TimesheetUserProjectMobileResponse
     /// </summary>
     public DateTime? CheckInDateTimeUtc { get; set; }
 
+    /// <summary>
+    /// <see cref="CheckInDateTimeUtc"/> on the user's clock - their time zone
+    /// (UTC when they have none). Null when they did not check in that day.
+    /// </summary>
+    public DateTime? CheckInDateTime { get; set; }
+
     /// <summary>The check-in selfie's link - a pre-signed URL. Null with no check-in.</summary>
     public string? CheckInSelfiePath { get; set; }
 
     /// <summary>When that session was checked out, in UTC. Null while it is open, or with no check-in.</summary>
     public DateTime? CheckOutDateTimeUtc { get; set; }
+
+    /// <summary>
+    /// <see cref="CheckOutDateTimeUtc"/> on the user's clock - their time zone
+    /// (UTC when they have none). Null while it is open, or with no check-in.
+    /// </summary>
+    public DateTime? CheckOutDateTime { get; set; }
 
     /// <summary>The check-out selfie's link - a pre-signed URL. Null until checked out.</summary>
     public string? CheckOutSelfiePath { get; set; }
