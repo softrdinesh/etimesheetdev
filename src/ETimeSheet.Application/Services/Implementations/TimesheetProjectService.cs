@@ -5343,6 +5343,32 @@ public class TimesheetProjectService : ITimesheetProjectService
                 "have not checked out yet. Please check out before checking in again.");
         }
 
+        // One check-in, and so one check-out, per user, project and day: a
+        // session already taken today - open or closed - refuses another.
+        if (await _timesheetProjectRepository.SelfieAttendanceExistsForDayAsync(
+                request.UserId,
+                request.ProjectId,
+                LocalMidnightToUtc(today, zone),
+                LocalMidnightToUtc(today.AddDays(1), zone),
+                cancellationToken))
+        {
+            throw new BusinessException(
+                "You have already checked in on this project today. You can check in only once a day per project.");
+        }
+
+        // One time log row per user, project and day: a day that already has
+        // an entry on this project cannot take a selfie session's time too.
+        if (await _timesheetProjectRepository.ProjectTimeLogExistsForDateAsync(
+                request.UserId,
+                request.ProjectId,
+                today,
+                cancellationToken))
+        {
+            throw new BusinessException(
+                $"Time is already logged on this project for today ({today:yyyy-MM-dd}). " +
+                "Please edit the existing time entry instead of checking in.");
+        }
+
         // The day is held to the time log's rules now, so the user learns at
         // check-in - not after a day's work - that the time could not be
         // logged. Checked before the upload, so a refused check-in leaves no
@@ -5441,6 +5467,19 @@ public class TimesheetProjectService : ITimesheetProjectService
                 logDate,
                 nameof(TimesheetProjectTimeLogSaveRequest.LogDate),
                 cancellationToken);
+
+            // One time log row per user, project and day: an entry added for
+            // today since check-in (from the web, say) is not doubled up.
+            if (await _timesheetProjectRepository.ProjectTimeLogExistsForDateAsync(
+                    attendance.UserId,
+                    attendance.ProjectId,
+                    logDate,
+                    cancellationToken))
+            {
+                throw new BusinessException(
+                    $"Time is already logged on this project for today ({logDate:yyyy-MM-dd}). " +
+                    "Please edit the existing time entry instead.");
+            }
 
             // A new entry, built as add-edit-timesheet-project-time-log builds
             // one with an id of 0, and with the same sheet code.
@@ -5722,7 +5761,7 @@ public class TimesheetProjectService : ITimesheetProjectService
             // A project with no activity in the range is still listed, once.
             if (days.Count == 0)
             {
-                projects.Add(assignment.ToUserProjectMobileResponse(null, null, 0));
+                projects.Add(assignment.ToUserProjectMobileResponse(null, null, 0, zone));
                 continue;
             }
 
@@ -5731,7 +5770,8 @@ public class TimesheetProjectService : ITimesheetProjectService
                 projects.Add(assignment.ToUserProjectMobileResponse(
                     day,
                     sessionsByDay.GetValueOrDefault(day),
-                    hoursByDay.GetValueOrDefault(day)));
+                    hoursByDay.GetValueOrDefault(day),
+                    zone));
             }
         }
 
