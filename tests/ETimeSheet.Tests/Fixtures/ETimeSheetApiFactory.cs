@@ -3,7 +3,10 @@ using ETimeSheet.Application.Models.Entities;
 using ETimeSheet.Infrastructure.Data;
 using ETimeSheet.Tests.Helpers;
 using ETimeSheet.Tests.TestData;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
@@ -101,7 +104,56 @@ public class ETimeSheetApiFactory : WebApplicationFactory<Program>
             // window" mean the same thing in every run.
             services.RemoveAll<IDateTimeProvider>();
             services.AddSingleton<IDateTimeProvider>(Clock);
+
+            // An addition, not a substitution: one extra path, in front of the
+            // untouched production pipeline. See AuthenticationProbePath.
+            services.AddTransient<IStartupFilter, AuthenticationProbeStartupFilter>();
         });
+    }
+
+    /// <summary>
+    /// A test-only endpoint that does what an <c>[Authorize]</c> endpoint does:
+    /// it authenticates the request with the application's default scheme -
+    /// the production <c>AddJwtBearer</c> registration and its validation
+    /// parameters, untouched - answering 200 when that succeeds and the
+    /// scheme's own challenge (401) when it does not.
+    /// <para>
+    /// It exists because every controller is <c>[AllowAnonymous]</c> while
+    /// authentication is switched off, so no API endpoint answers 401 today and
+    /// <c>AuthenticationTests</c> would have nothing to prove the bearer
+    /// configuration against. When security is switched back on, point those
+    /// tests at a real protected endpoint and remove this.
+    /// </para>
+    /// <para>
+    /// It lives on this shared host rather than on a second one built with
+    /// <c>WithWebHostBuilder</c>: Quartz 3.x keeps its scheduler registry and
+    /// log provider in static state, so a second host in the same process
+    /// shares - and on disposal shuts down and poisons - the first host's
+    /// scheduler, failing later hosts with <c>ObjectDisposedException</c>.
+    /// Never build a second host in this suite.
+    /// </para>
+    /// </summary>
+    public const string AuthenticationProbePath = "/__test/authentication-probe";
+
+    private sealed class AuthenticationProbeStartupFilter : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Map(AuthenticationProbePath, probe => probe.Run(async context =>
+            {
+                var result = await context.AuthenticateAsync();
+
+                if (!result.Succeeded)
+                {
+                    await context.ChallengeAsync();
+                    return;
+                }
+
+                context.Response.StatusCode = StatusCodes.Status200OK;
+            }));
+
+            next(app);
+        };
     }
 
     /// <summary>
