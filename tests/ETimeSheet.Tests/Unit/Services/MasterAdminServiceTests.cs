@@ -185,7 +185,10 @@ public class MasterAdminServiceTests
         var exception = await Assert.ThrowsAsync<NotFoundException>(
             () => CreateService().SaveClientAsync(MasterAdminTestData.ValidRequest(clientId: 77)));
 
-        Assert.Contains("77", exception.Message);
+        // The user-facing message names the resource, not its id.
+        Assert.Equal(
+            "The client was not found. It may have been removed - please refresh and try again.",
+            exception.Message);
         _repository.Verify(
             repository => repository.SaveClientAsync(
                 It.IsAny<ClientSaveRequest>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()),
