@@ -22,7 +22,7 @@ public abstract class IntegrationTestBase : IAsyncLifetime
 
     public Task InitializeAsync() => Factory.ResetDatabaseAsync();
 
-    public Task DisposeAsync() => Task.CompletedTask;
+    public virtual Task DisposeAsync() => Task.CompletedTask;
 
     /// <summary>A client authenticated as a plain employee, holding no permissions.</summary>
     protected HttpClient EmployeeClient() => Factory.CreateAuthenticatedClient(
