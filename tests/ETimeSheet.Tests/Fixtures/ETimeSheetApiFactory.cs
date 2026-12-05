@@ -168,6 +168,11 @@ public class ETimeSheetApiFactory : WebApplicationFactory<Program>
             await ExecuteScriptAsync(dbContext, command);
         }
 
+        foreach (var command in ColumnsTheProceduresNeedBeyondTheModel)
+        {
+            await ExecuteScriptAsync(dbContext, command);
+        }
+
         foreach (var batch in ReadSchemaBatches("procedures"))
         {
             await ExecuteScriptAsync(dbContext, batch);
@@ -193,6 +198,29 @@ public class ETimeSheetApiFactory : WebApplicationFactory<Program>
     /// </summary>
     private static readonly IReadOnlySet<string> TablesBuiltFromTheModel =
         new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Organization", "Signup" };
+
+    /// <summary>
+    /// Columns of <see cref="TablesBuiltFromTheModel"/> that the EF mapping
+    /// does not carry but a recorded procedure reads, added to the container
+    /// after those tables are built and before the procedures are replayed.
+    /// <para>
+    /// SQL Server defers name resolution for a missing <i>table</i>, but not
+    /// for a missing <i>column</i> of a table that exists: without these,
+    /// creating the procedure fails with <c>Invalid column name</c> and the
+    /// whole container build - and so every integration test - fails with it.
+    /// </para>
+    /// <para>
+    /// <c>dbo.spc_Signup_timesheet_user</c> reads
+    /// <c>dbo.Organization.OrganizationSize</c>; its type follows
+    /// <c>dbo.Signup.OrganizationSize</c> (<c>nvarchar(15)</c>), which the
+    /// procedure copies it into. Add a column here only when a recorded
+    /// procedure needs it and the mapping does not have it.
+    /// </para>
+    /// </summary>
+    private static readonly IReadOnlyList<string> ColumnsTheProceduresNeedBeyondTheModel = new[]
+    {
+        "ALTER TABLE dbo.Organization ADD OrganizationSize nvarchar(15) NULL;"
+    };
 
     /// <summary>
     /// The CREATE TABLE commands for <see cref="TablesBuiltFromTheModel"/>,
