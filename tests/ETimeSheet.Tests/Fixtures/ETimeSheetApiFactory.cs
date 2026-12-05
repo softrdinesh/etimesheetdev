@@ -559,11 +559,11 @@ public class ETimeSheetApiFactory : WebApplicationFactory<Program>
                 SET IDENTITY_INSERT dbo.TimesheetClientSetup ON;
                 INSERT INTO dbo.TimesheetClientSetup
                     (ClientID, ClientCode, Clientname, BillingEmail, PhoneNumber,
-                     payment_terms_days, Currencycode, CountryID, IsDeleted, DeleteDate)
+                     payment_terms_days, Currencycode, CountryID, IsDeleted, DeleteDate, OrganizationID)
                 VALUES
                     ({client.ClientId}, {client.ClientCode}, {client.ClientName}, {client.BillingEmail},
                      {client.PhoneNumber}, {client.PaymentTermsDays}, {client.CurrencyCode},
-                     {client.CountryId}, {client.IsDeleted}, {client.DeleteDate});
+                     {client.CountryId}, {client.IsDeleted}, {client.DeleteDate}, {client.OrganizationId});
                 SET IDENTITY_INSERT dbo.TimesheetClientSetup OFF;");
         }
     }

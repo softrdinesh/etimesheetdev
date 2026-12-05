@@ -71,6 +71,7 @@ public class MasterAdminEndpointTests : IntegrationTestBase
         Add(nameof(ClientSaveRequest.PaymentTermsDays), request.PaymentTermsDays);
         Add(nameof(ClientSaveRequest.CountryId), request.CountryId);
         Add(nameof(ClientSaveRequest.TaxIdentifier), request.TaxIdentifier);
+        Add(nameof(ClientSaveRequest.OrganizationId), request.OrganizationId);
 
         return Client().PostAsync(SaveUrl, form);
     }
