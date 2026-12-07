@@ -621,6 +621,79 @@ public class ETimeSheetApiFactory : WebApplicationFactory<Program>
     }
 
     /// <summary>
+    /// Inserts rows of any mapped table directly, to arrange a test, keeping
+    /// the ids the test chose.
+    /// <para>
+    /// Every report table has an <c>IDENTITY</c> key, and the tests need to pick
+    /// those ids: they are the join keys between projects, time logs,
+    /// submissions and assignments. So when the rows carry ids,
+    /// <c>IDENTITY_INSERT</c> is switched on for the insert, on the same
+    /// connection, and off again afterwards. Rows that leave the key at its
+    /// default are numbered by the database as usual.
+    /// </para>
+    /// <para>
+    /// Like the schema build, it refuses to touch anything but the throwaway
+    /// container.
+    /// </para>
+    /// </summary>
+    public async Task SeedRowsAsync<TEntity>(params TEntity[] rows)
+        where TEntity : class
+    {
+        if (rows.Length == 0)
+        {
+            return;
+        }
+
+        await using var scope = Services.CreateAsyncScope();
+
+        AssertUsingThrowawayContainer(scope.ServiceProvider);
+
+        var dbContext = scope.ServiceProvider.GetRequiredService<Context>();
+        var entityType = dbContext.Model.FindEntityType(typeof(TEntity))
+            ?? throw new InvalidOperationException($"{typeof(TEntity).Name} is not mapped.");
+        var table = $"[{entityType.GetSchema() ?? "dbo"}].[{entityType.GetTableName()}]";
+        var key = entityType.FindPrimaryKey()?.Properties.SingleOrDefault();
+
+        var keepIds = key?.PropertyInfo is { } keyProperty
+                      && rows.Any(row => !Equals(keyProperty.GetValue(row), Activator.CreateInstance(keyProperty.PropertyType)));
+
+        // One connection for the switch and the insert: IDENTITY_INSERT is a
+        // session setting.
+        await dbContext.Database.OpenConnectionAsync();
+
+        try
+        {
+            var hasIdentity = keepIds && await TableHasIdentityAsync(dbContext, table);
+
+            if (hasIdentity)
+            {
+                await ExecuteScriptAsync(dbContext, $"SET IDENTITY_INSERT {table} ON;");
+            }
+
+            dbContext.Set<TEntity>().AddRange(rows);
+            await dbContext.SaveChangesAsync();
+
+            if (hasIdentity)
+            {
+                await ExecuteScriptAsync(dbContext, $"SET IDENTITY_INSERT {table} OFF;");
+            }
+        }
+        finally
+        {
+            await dbContext.Database.CloseConnectionAsync();
+        }
+    }
+
+    private static async Task<bool> TableHasIdentityAsync(Context dbContext, string table)
+    {
+        await using var command = dbContext.Database.GetDbConnection().CreateCommand();
+
+        command.CommandText = $"SELECT OBJECTPROPERTY(OBJECT_ID(N'{table}'), 'TableHasIdentity');";
+
+        return await command.ExecuteScalarAsync() is int flag && flag == 1;
+    }
+
+    /// <summary>
     /// Reads one client straight from the table, deleted or not - to check what
     /// an endpoint actually wrote, rather than what it answered.
     /// </summary>

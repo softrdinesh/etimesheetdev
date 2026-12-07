@@ -238,3 +238,165 @@ public class HttpDocumentUploader : IDocumentUploader
         public string? Path { get; set; }
     }
 }
+
+/// <summary>
+/// <see cref="IPdfRenderer"/> over PuppeteerSharp: a headless Chromium loads the
+/// HTML and prints it, exactly as the browser's own "Save as PDF" would.
+/// <para>
+/// A singleton. Starting Chromium takes a second or two, so one browser is
+/// launched on the first report and kept; every report opens its own page
+/// (tab) in it and closes it afterwards, so reports printed at the same time do
+/// not share state. If the browser dies it is launched again on the next report.
+/// </para>
+/// </summary>
+public sealed class PuppeteerPdfRenderer : IPdfRenderer, IAsyncDisposable
+{
+    private readonly PdfSettings _settings;
+    private readonly ILogger<PuppeteerPdfRenderer> _logger;
+    private readonly SemaphoreSlim _launchLock = new(1, 1);
+
+    private PuppeteerSharp.IBrowser? _browser;
+
+    public PuppeteerPdfRenderer(IOptions<PdfSettings> settings, ILogger<PuppeteerPdfRenderer> logger)
+    {
+        _settings = settings.Value;
+        _logger = logger;
+    }
+
+    public async Task<byte[]> RenderAsync(
+        string html,
+        string headerTemplate,
+        string footerTemplate,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var browser = await GetBrowserAsync(cancellationToken);
+        var timeoutMilliseconds = _settings.TimeoutSeconds * 1000;
+
+        await using var page = await browser.NewPageAsync();
+        page.DefaultTimeout = timeoutMilliseconds;
+
+        // The report is one self-contained document - inline CSS and SVG, no
+        // external files - so "load" is all there is to wait for.
+        await page.SetContentAsync(html, new PuppeteerSharp.NavigationOptions
+        {
+            WaitUntil = new[] { PuppeteerSharp.WaitUntilNavigation.Load },
+            Timeout = timeoutMilliseconds,
+        });
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        return await page.PdfDataAsync(new PuppeteerSharp.PdfOptions
+        {
+            Format = PuppeteerSharp.Media.PaperFormat.A4,
+            PrintBackground = true,
+            DisplayHeaderFooter = true,
+            HeaderTemplate = headerTemplate,
+            FooterTemplate = footerTemplate,
+            MarginOptions = new PuppeteerSharp.Media.MarginOptions
+            {
+                Top = "16mm",
+                Bottom = "16mm",
+                Left = "14mm",
+                Right = "14mm",
+            },
+        });
+    }
+
+    private async Task<PuppeteerSharp.IBrowser> GetBrowserAsync(CancellationToken cancellationToken)
+    {
+        if (_browser is { IsClosed: false, IsConnected: true } running)
+        {
+            return running;
+        }
+
+        await _launchLock.WaitAsync(cancellationToken);
+
+        try
+        {
+            if (_browser is { IsClosed: false, IsConnected: true } launchedMeanwhile)
+            {
+                return launchedMeanwhile;
+            }
+
+            if (_browser is not null)
+            {
+                _logger.LogWarning("The PDF browser was no longer running; launching it again.");
+                await DisposeBrowserAsync();
+            }
+
+            var executablePath = await ResolveExecutablePathAsync();
+
+            _browser = await PuppeteerSharp.Puppeteer.LaunchAsync(new PuppeteerSharp.LaunchOptions
+            {
+                Headless = true,
+                ExecutablePath = executablePath,
+                Args = _settings.BrowserArgs,
+                Timeout = _settings.TimeoutSeconds * 1000,
+            });
+
+            _logger.LogInformation("PDF browser launched from {ExecutablePath}.", executablePath);
+
+            return _browser;
+        }
+        finally
+        {
+            _launchLock.Release();
+        }
+    }
+
+    private async Task<string> ResolveExecutablePathAsync()
+    {
+        if (!string.IsNullOrWhiteSpace(_settings.ExecutablePath))
+        {
+            return _settings.ExecutablePath;
+        }
+
+        var downloadPath = Path.IsPathRooted(_settings.DownloadPath)
+            ? _settings.DownloadPath
+            : Path.Combine(AppContext.BaseDirectory, _settings.DownloadPath);
+
+        Directory.CreateDirectory(downloadPath);
+
+        // Downloads only when the folder does not already hold this build, so
+        // only the very first report on a machine pays for it.
+        var fetcher = new PuppeteerSharp.BrowserFetcher(new PuppeteerSharp.BrowserFetcherOptions { Path = downloadPath });
+
+        _logger.LogInformation("Making sure a Chromium build is available in {DownloadPath}.", downloadPath);
+
+        var installed = await fetcher.DownloadAsync();
+
+        return installed.GetExecutablePath();
+    }
+
+    private async Task DisposeBrowserAsync()
+    {
+        var browser = _browser;
+        _browser = null;
+
+        if (browser is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await browser.CloseAsync();
+        }
+        catch (Exception exception)
+        {
+            // Closing a browser that has already crashed can throw; it is gone
+            // either way.
+            _logger.LogDebug(exception, "Ignoring an error while closing the PDF browser.");
+        }
+
+        browser.Dispose();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await DisposeBrowserAsync();
+        _launchLock.Dispose();
+    }
+}
