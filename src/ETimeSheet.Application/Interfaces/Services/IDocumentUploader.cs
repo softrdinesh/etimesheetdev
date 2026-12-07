@@ -47,3 +47,21 @@ public interface IDocumentUploader
         string? contentType,
         CancellationToken cancellationToken = default);
 }
+
+/// <summary>
+/// Prints an HTML document to an A4 PDF.
+/// <para>
+/// The header and footer templates are repeated on every page by the browser;
+/// inside them an element with class <c>pageNumber</c> or <c>totalPages</c> is
+/// filled in with the page number and page count. They are rendered outside the
+/// document, so they carry their own inline styles.
+/// </para>
+/// </summary>
+public interface IPdfRenderer
+{
+    Task<byte[]> RenderAsync(
+        string html,
+        string headerTemplate,
+        string footerTemplate,
+        CancellationToken cancellationToken = default);
+}

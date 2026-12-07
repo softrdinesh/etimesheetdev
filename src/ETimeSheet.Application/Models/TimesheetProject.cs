@@ -3680,3 +3680,527 @@ public class TimesheetUserProjectDetailsMobileDetail
 
     public int? TimeLogHours { get; set; }
 }
+
+// =============================================================================
+// Reports - the shapes behind the timesheet-download-*-report endpoints: the
+// request, the rows read from the database, and the finished report each PDF
+// is printed from.
+// =============================================================================
+
+// ---------------------------------------------------------------- request ----
+
+/// <summary>
+/// The filter every report takes. <c>orgId</c>, <c>fromDate</c> and
+/// <c>toDate</c> are required; the rest narrow the report down.
+/// </summary>
+public class TimesheetReportRequest
+{
+    /// <summary>The organisation the report is for. Required.</summary>
+    public int OrgId { get; set; }
+
+    /// <summary>First day of the report, inclusive - a date, e.g. <c>2026-11-01</c>. Required.</summary>
+    public DateTime? FromDate { get; set; }
+
+    /// <summary>Last day of the report, inclusive - a date, e.g. <c>2026-11-30</c>. Required.</summary>
+    public DateTime? ToDate { get; set; }
+
+    /// <summary>Only this project. Optional.</summary>
+    public int? ProjectId { get; set; }
+
+    /// <summary>Only this user. Optional.</summary>
+    public int? UserId { get; set; }
+
+    /// <summary>
+    /// Only projects with this submission frequency: <c>1</c> = Weekly,
+    /// <c>3</c> = Monthly (<c>dbo.TimesheetProject.SubmissionFrequency</c>). Optional.
+    /// </summary>
+    public int? SubmissionType { get; set; }
+}
+
+/// <summary>A printed report, ready to be sent as a download.</summary>
+public class TimesheetReportFile
+{
+    public string FileName { get; init; } = string.Empty;
+
+    public string ContentType { get; init; } = "application/pdf";
+
+    public byte[] Content { get; init; } = Array.Empty<byte>();
+}
+
+// ------------------------------------------------- rows read by the repository ----
+
+/// <summary>A project of the organisation, with its client, status and currency.</summary>
+public class ReportProjectRow
+{
+    public int ProjectId { get; init; }
+
+    public string Code { get; init; } = string.Empty;
+
+    public string? ProjectName { get; init; }
+
+    public int ClientId { get; init; }
+
+    public string? ClientName { get; init; }
+
+    public DateTime? StartDate { get; init; }
+
+    public DateTime? EndDate { get; init; }
+
+    public int? SubmissionFrequency { get; init; }
+
+    public decimal? TotalBudget { get; init; }
+
+    public string? StatusName { get; init; }
+
+    public string? CurrencySymbol { get; init; }
+
+    public string? CurrencyName { get; init; }
+}
+
+/// <summary>A user (<c>dbo.Signup</c>): the only personal details the database holds.</summary>
+public class ReportUserRow
+{
+    public int UserId { get; init; }
+
+    public string Name { get; init; } = string.Empty;
+
+    public string Email { get; init; } = string.Empty;
+}
+
+/// <summary>One live <c>dbo.TimesheetProjectTimeLog</c> row.</summary>
+public class ReportTimeLogRow
+{
+    public int TimesheetProjectTimeLogId { get; init; }
+
+    public int UserId { get; init; }
+
+    public int ProjectId { get; init; }
+
+    public string SheetSubmissionCode { get; init; } = string.Empty;
+
+    public DateTime LogDate { get; init; }
+
+    public int HoursLogged { get; init; }
+
+    public string? Description { get; init; }
+
+    public bool? IsRemoteLog { get; init; }
+
+    public int? IsLoggedFromMobile { get; init; }
+}
+
+/// <summary>One live <c>dbo.TimesheetProjectSubmission</c> row.</summary>
+public class ReportSubmissionRow
+{
+    public int TimesheetProjectSubmissionId { get; init; }
+
+    public string SheetSubmissionCode { get; init; } = string.Empty;
+
+    public int UserId { get; init; }
+
+    public int ProjectId { get; init; }
+
+    public int StatusId { get; init; }
+
+    public DateTime PeriodStartDate { get; init; }
+
+    public DateTime PeriodEndDate { get; init; }
+
+    public DateTime? SubmittedDate { get; init; }
+
+    public int? ApprovedBy { get; init; }
+
+    public DateTime? ApprovedDate { get; init; }
+
+    public int? RejectedBy { get; init; }
+
+    public DateTime? RejectedDate { get; init; }
+
+    public string? RejectionReason { get; init; }
+
+    public int? IsAutoApprove { get; init; }
+}
+
+/// <summary>A user's live <c>dbo.TimesheetMasterSetup</c>: their working week and daily hours.</summary>
+public class ReportWorkScheduleRow
+{
+    public int UserId { get; init; }
+
+    public TimeSpan? MaxTimeInHrs { get; init; }
+
+    public int? StartDay { get; init; }
+
+    public int? EndDay { get; init; }
+
+    public int? ContractType { get; init; }
+
+    public int? CountryId { get; init; }
+}
+
+/// <summary>An approved leave application overlapping the report.</summary>
+public class ReportLeaveRow
+{
+    public int UserId { get; init; }
+
+    public DateTime StartDate { get; init; }
+
+    public DateTime EndDate { get; init; }
+
+    public decimal? NoOfDays { get; init; }
+}
+
+/// <summary>One <c>dbo.TimesheetProjectBudget</c> line, with its category name.</summary>
+public class ReportBudgetLineRow
+{
+    public int ProjectId { get; init; }
+
+    public string? CategoryName { get; init; }
+
+    public decimal AllocatedHours { get; init; }
+
+    public decimal HourlyRate { get; init; }
+
+    public decimal AllocatedAmount { get; init; }
+}
+
+/// <summary>A user's assignment to a project (<c>dbo.Timesheet_Users_Project_setup</c>).</summary>
+public class ReportProjectMemberRow
+{
+    public int ProjectId { get; init; }
+
+    public int UserId { get; init; }
+
+    public decimal? CostRate { get; init; }
+
+    public decimal? BillRate { get; init; }
+
+    public int? MaxLogHoursPerDay { get; init; }
+}
+
+/// <summary>Hours a user logged on a project, summed in the database - per month, or over a range.</summary>
+public class ReportHoursRow
+{
+    public int ProjectId { get; init; }
+
+    public int UserId { get; init; }
+
+    /// <summary>The month's year, or 0 when the row is a total over a range.</summary>
+    public int Year { get; init; }
+
+    /// <summary>The month (1-12), or 0 when the row is a total over a range.</summary>
+    public int Month { get; init; }
+
+    public int Hours { get; init; }
+}
+
+// ------------------------------------------------------- the printed reports ----
+
+/// <summary>What every report's header shows.</summary>
+public class ReportHeader
+{
+    public int OrganizationId { get; init; }
+
+    public string OrganizationName { get; init; } = string.Empty;
+
+    public DateTime FromDate { get; init; }
+
+    public DateTime ToDate { get; init; }
+
+    public DateTime GeneratedAtUtc { get; init; }
+
+    /// <summary>The filters applied, already in words.</summary>
+    public IReadOnlyList<string> Filters { get; init; } = Array.Empty<string>();
+}
+
+/// <summary>Logged Time Report: who logged what, on which project and sheet.</summary>
+public class LoggedTimeReport
+{
+    public ReportHeader Header { get; init; } = new();
+
+    public IReadOnlyList<LoggedTimeEmployee> Employees { get; init; } = Array.Empty<LoggedTimeEmployee>();
+
+    public int TotalHours { get; init; }
+
+    public int ProjectCount { get; init; }
+
+    public int SheetCount { get; init; }
+
+    public int EntryCount { get; init; }
+
+    /// <summary>Hours and sheet counts per sheet status, in a fixed order.</summary>
+    public IReadOnlyList<LoggedTimeStatusTotal> StatusTotals { get; init; } = Array.Empty<LoggedTimeStatusTotal>();
+}
+
+public class LoggedTimeStatusTotal
+{
+    public string Status { get; init; } = string.Empty;
+
+    public int Hours { get; init; }
+
+    public int SheetCount { get; init; }
+}
+
+public class LoggedTimeEmployee
+{
+    public int UserId { get; init; }
+
+    public string Name { get; init; } = string.Empty;
+
+    public string Email { get; init; } = string.Empty;
+
+    public IReadOnlyList<LoggedTimeProject> Projects { get; init; } = Array.Empty<LoggedTimeProject>();
+
+    public int TotalHours { get; init; }
+
+    public int DaysLogged { get; init; }
+
+    public int SheetCount { get; init; }
+
+    public int EntryCount { get; init; }
+}
+
+public class LoggedTimeProject
+{
+    public string Code { get; init; } = string.Empty;
+
+    public string Name { get; init; } = string.Empty;
+
+    public string? ClientName { get; init; }
+
+    public string? SubmissionFrequencyName { get; init; }
+
+    public IReadOnlyList<LoggedTimeSheet> Sheets { get; init; } = Array.Empty<LoggedTimeSheet>();
+
+    public int TotalHours { get; init; }
+
+    public int DaysLogged { get; init; }
+}
+
+public class LoggedTimeSheet
+{
+    public string SheetCode { get; init; } = string.Empty;
+
+    /// <summary><c>TimesheetProjectSubmissionID</c>; null until the sheet is submitted.</summary>
+    public int? SheetId { get; init; }
+
+    /// <summary>Approved, Submitted, Rejected, Pending or Not submitted.</summary>
+    public string Status { get; init; } = string.Empty;
+
+    public DateTime PeriodStart { get; init; }
+
+    public DateTime PeriodEnd { get; init; }
+
+    /// <summary>Who acted on the sheet and when, already in words.</summary>
+    public string ActionText { get; init; } = string.Empty;
+
+    public string? RejectionReason { get; init; }
+
+    public IReadOnlyList<LoggedTimeEntry> Entries { get; init; } = Array.Empty<LoggedTimeEntry>();
+
+    public int TotalHours { get; init; }
+}
+
+public class LoggedTimeEntry
+{
+    public DateTime LogDate { get; init; }
+
+    /// <summary>Office, Remote or Mobile; null when the log does not say.</summary>
+    public string? Mode { get; init; }
+
+    public string? Description { get; init; }
+
+    public int Hours { get; init; }
+}
+
+/// <summary>Overtime Report: employees who logged more than their expected hours.</summary>
+public class OvertimeReport
+{
+    public ReportHeader Header { get; init; } = new();
+
+    /// <summary>Listed employees, highest net extra first.</summary>
+    public IReadOnlyList<OvertimeEmployee> Employees { get; init; } = Array.Empty<OvertimeEmployee>();
+
+    /// <summary>Employees with a timesheet setup who logged time under the filters.</summary>
+    public int EmployeesInScope { get; init; }
+
+    /// <summary>Employees who logged time but have no timesheet setup, so no expected hours.</summary>
+    public int EmployeesWithoutSetup { get; init; }
+
+    public IReadOnlyList<OvertimeHoliday> Holidays { get; init; } = Array.Empty<OvertimeHoliday>();
+}
+
+public class OvertimeHoliday
+{
+    public DateTime Date { get; init; }
+
+    public string? Description { get; init; }
+}
+
+public class OvertimeEmployee
+{
+    public int UserId { get; init; }
+
+    public string Name { get; init; } = string.Empty;
+
+    public string Email { get; init; } = string.Empty;
+
+    /// <summary>Full time, Part time, or null when the setup does not say.</summary>
+    public string? ContractType { get; init; }
+
+    public decimal DailyExpectedHours { get; init; }
+
+    /// <summary>The working week in words, e.g. <c>Mon–Fri</c>.</summary>
+    public string WorkingWeek { get; init; } = string.Empty;
+
+    public IReadOnlyList<OvertimeDay> Days { get; init; } = Array.Empty<OvertimeDay>();
+
+    public IReadOnlyList<OvertimeProjectShare> ExtraByProject { get; init; } = Array.Empty<OvertimeProjectShare>();
+
+    public decimal ExpectedHours { get; init; }
+
+    public decimal LoggedHours { get; init; }
+
+    public decimal ExtraHours { get; init; }
+
+    public decimal ExtraPercent { get; init; }
+
+    public int WorkingDays { get; init; }
+}
+
+public class OvertimeDay
+{
+    public DateTime Date { get; init; }
+
+    /// <summary>work, weekend, holiday or leave.</summary>
+    public string DayType { get; init; } = string.Empty;
+
+    public decimal ExpectedHours { get; init; }
+
+    public decimal LoggedHours { get; init; }
+
+    public decimal ExtraHours => LoggedHours - ExpectedHours;
+}
+
+public class OvertimeProjectShare
+{
+    public string Code { get; init; } = string.Empty;
+
+    public string Name { get; init; } = string.Empty;
+
+    public decimal ExtraHours { get; init; }
+}
+
+/// <summary>Project Budget Report: budget against cost, by project and by employee.</summary>
+public class BudgetReport
+{
+    public ReportHeader Header { get; init; } = new();
+
+    public IReadOnlyList<BudgetProject> Projects { get; init; } = Array.Empty<BudgetProject>();
+
+    /// <summary>The one currency symbol every project shares, or null when they differ.</summary>
+    public string? CommonCurrencySymbol { get; init; }
+}
+
+public class BudgetProject
+{
+    public string Code { get; init; } = string.Empty;
+
+    public string Name { get; init; } = string.Empty;
+
+    public string? ClientName { get; init; }
+
+    public string? StatusName { get; init; }
+
+    public DateTime? StartDate { get; init; }
+
+    public DateTime? EndDate { get; init; }
+
+    public string CurrencySymbol { get; init; } = string.Empty;
+
+    public IReadOnlyList<BudgetLine> Lines { get; init; } = Array.Empty<BudgetLine>();
+
+    public IReadOnlyList<BudgetMember> Members { get; init; } = Array.Empty<BudgetMember>();
+
+    /// <summary>Spend per calendar month, from the first month with time logged up to the report's last month.</summary>
+    public IReadOnlyList<BudgetMonth> Months { get; init; } = Array.Empty<BudgetMonth>();
+
+    public decimal Budget { get; init; }
+
+    public decimal BudgetHours { get; init; }
+
+    public decimal UsedToDate { get; init; }
+
+    public decimal HoursToDate { get; init; }
+
+    public decimal PeriodExpected { get; init; }
+
+    public decimal PeriodUsed { get; init; }
+
+    public decimal PeriodBillable { get; init; }
+
+    public decimal PeriodHours { get; init; }
+
+    public decimal PeriodPlannedHours { get; init; }
+
+    public int PeriodWorkingDays { get; init; }
+
+    /// <summary>Share of the project's timeline gone by the report's last day; null without both dates.</summary>
+    public decimal? ElapsedPercent { get; init; }
+
+    /// <summary>Cost at the end if spending carries on at today's pace; null without a timeline.</summary>
+    public decimal? Forecast { get; init; }
+
+    /// <summary>on-track, at-risk, over-budget, under-utilised or no-budget.</summary>
+    public string Health { get; init; } = string.Empty;
+
+    public decimal Remaining => Budget - UsedToDate;
+
+    public decimal UsedPercent => Budget > 0 ? UsedToDate / Budget * 100 : 0;
+}
+
+public class BudgetLine
+{
+    public string Category { get; init; } = string.Empty;
+
+    public decimal Hours { get; init; }
+
+    public decimal Rate { get; init; }
+
+    public decimal Amount { get; init; }
+}
+
+public class BudgetMember
+{
+    public int UserId { get; init; }
+
+    public string Name { get; init; } = string.Empty;
+
+    public string Email { get; init; } = string.Empty;
+
+    public decimal CostRate { get; init; }
+
+    public bool HasCostRate { get; init; }
+
+    public int? MaxHoursPerDay { get; init; }
+
+    public decimal PlannedHours { get; init; }
+
+    public decimal Expected { get; init; }
+
+    public decimal LoggedHours { get; init; }
+
+    public decimal Used { get; init; }
+
+    public decimal Billable { get; init; }
+
+    public decimal UsedToDate { get; init; }
+
+    public decimal Variance => Expected - Used;
+}
+
+public class BudgetMonth
+{
+    public DateTime Month { get; init; }
+
+    public decimal Spend { get; init; }
+}

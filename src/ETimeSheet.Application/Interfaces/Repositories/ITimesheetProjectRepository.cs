@@ -1114,4 +1114,93 @@ public interface ITimesheetProjectRepository
         DateTime? fromUtc,
         DateTime? toUtc,
         CancellationToken cancellationToken = default);
+
+    // ---- Reports (timesheet-download-*-report) - read-only ----
+
+    /// <summary>The organisation's name, or null when no such organisation exists.</summary>
+    Task<string?> GetReportOrganizationNameAsync(int organizationId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The organisation's projects, narrowed to one project and/or one
+    /// submission frequency when those are given.
+    /// </summary>
+    Task<IReadOnlyList<ReportProjectRow>> GetReportProjectsAsync(
+        int organizationId,
+        int? projectId,
+        int? submissionFrequency,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Whether the user exists and belongs to the organisation.</summary>
+    Task<bool> ReportUserBelongsToOrganizationAsync(int userId, int organizationId, CancellationToken cancellationToken = default);
+
+    /// <summary>The users with these ids.</summary>
+    Task<IReadOnlyList<ReportUserRow>> GetReportUsersAsync(
+        IReadOnlyCollection<int> userIds,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Live time logs of these projects between the two dates, inclusive, optionally for one user.</summary>
+    Task<IReadOnlyList<ReportTimeLogRow>> GetReportTimeLogsAsync(
+        int organizationId,
+        IReadOnlyCollection<int> projectIds,
+        int? userId,
+        DateTime fromDate,
+        DateTime toDate,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Live submissions of these projects whose period overlaps the two dates.</summary>
+    Task<IReadOnlyList<ReportSubmissionRow>> GetReportSubmissionsAsync(
+        int organizationId,
+        IReadOnlyCollection<int> projectIds,
+        int? userId,
+        DateTime fromDate,
+        DateTime toDate,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Daily hours logged by these users on any project of the organisation, between the two dates.</summary>
+    Task<IReadOnlyList<ReportTimeLogRow>> GetReportUserDailyHoursAsync(
+        int organizationId,
+        IReadOnlyCollection<int> userIds,
+        DateTime fromDate,
+        DateTime toDate,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>The live timesheet setups of these users.</summary>
+    Task<IReadOnlyList<ReportWorkScheduleRow>> GetReportWorkSchedulesAsync(
+        int organizationId,
+        IReadOnlyCollection<int> userIds,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Leave applications of these users, in this status, overlapping the two dates.</summary>
+    Task<IReadOnlyList<ReportLeaveRow>> GetReportLeavesAsync(
+        int organizationId,
+        IReadOnlyCollection<int> userIds,
+        int leaveStatus,
+        DateTime fromDate,
+        DateTime toDate,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>The budget lines of these projects.</summary>
+    Task<IReadOnlyList<ReportBudgetLineRow>> GetReportBudgetLinesAsync(
+        IReadOnlyCollection<int> projectIds,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>The live user assignments of these projects.</summary>
+    Task<IReadOnlyList<ReportProjectMemberRow>> GetReportProjectMembersAsync(
+        IReadOnlyCollection<int> projectIds,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Hours per project, user and calendar month, from the first log up to <paramref name="toDate"/>.</summary>
+    Task<IReadOnlyList<ReportHoursRow>> GetReportMonthlyHoursAsync(
+        int organizationId,
+        IReadOnlyCollection<int> projectIds,
+        DateTime toDate,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Hours per project and user between the two dates.</summary>
+    Task<IReadOnlyList<ReportHoursRow>> GetReportHoursAsync(
+        int organizationId,
+        IReadOnlyCollection<int> projectIds,
+        DateTime fromDate,
+        DateTime toDate,
+        CancellationToken cancellationToken = default);
 }

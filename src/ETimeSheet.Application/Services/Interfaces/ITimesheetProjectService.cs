@@ -882,4 +882,15 @@ public interface ITimesheetProjectService
         DateTime? fromDate,
         DateTime? toDate,
         CancellationToken cancellationToken = default);
+
+    // ---- Reports: PDFs printed from live data ----
+
+    /// <summary>Logged Time Report: every employee's hours, by project and sheet.</summary>
+    Task<TimesheetReportFile> GetLoggedTimeReportAsync(TimesheetReportRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>Overtime Report: employees who logged more than their expected hours.</summary>
+    Task<TimesheetReportFile> GetOvertimeReportAsync(TimesheetReportRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>Project Budget Report: budget against cost, by project and by employee.</summary>
+    Task<TimesheetReportFile> GetBudgetReportAsync(TimesheetReportRequest request, CancellationToken cancellationToken = default);
 }

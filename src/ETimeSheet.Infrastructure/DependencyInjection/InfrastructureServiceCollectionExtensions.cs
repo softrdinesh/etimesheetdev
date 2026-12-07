@@ -184,6 +184,10 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddScoped<ITokenService, TokenService>();
         services.AddSingleton<IDateTimeProvider, SystemDateTimeProvider>();
 
+        // A singleton: it owns the one headless Chromium every report prints
+        // with, launched on the first report and closed when the host stops.
+        services.AddSingleton<IPdfRenderer, PuppeteerPdfRenderer>();
+
         // The external document service, as a typed HttpClient rooted at the
         // configured base URL - the endpoint paths are relative constants.
         services.AddHttpClient<IDocumentUploader, HttpDocumentUploader>((provider, client) =>

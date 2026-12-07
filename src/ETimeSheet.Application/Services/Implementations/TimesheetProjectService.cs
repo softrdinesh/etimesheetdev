@@ -127,6 +127,9 @@ public class TimesheetProjectService : ITimesheetProjectService
     private readonly DefaultPasswordSettings _defaultPasswordSettings;
     private readonly ILogger<TimesheetProjectService> _logger;
 
+    /// <summary>Prints the report PDFs.</summary>
+    private readonly IPdfRenderer _pdfRenderer;
+
     public TimesheetProjectService(
         ITimesheetProjectRepository timesheetProjectRepository,
         IDateTimeProvider dateTimeProvider,
@@ -135,8 +138,10 @@ public class TimesheetProjectService : ITimesheetProjectService
         IDocumentUploader documentUploader,
         IOptions<WelcomeEmailSettings> welcomeEmailSettings,
         IOptions<DefaultPasswordSettings> defaultPasswordSettings,
+        IPdfRenderer pdfRenderer,
         ILogger<TimesheetProjectService> logger)
     {
+        _pdfRenderer = pdfRenderer;
         _timesheetProjectRepository = timesheetProjectRepository;
         _dateTimeProvider = dateTimeProvider;
         _emailSender = emailSender;
@@ -5808,5 +5813,880 @@ public class TimesheetProjectService : ITimesheetProjectService
         }
 
         return DateTime.SpecifyKind(TimeZoneInfo.ConvertTimeToUtc(midnight, zone), DateTimeKind.Unspecified);
+    }
+
+    // ===================================================== Logged Time Report ==
+
+    public async Task<TimesheetReportFile> GetLoggedTimeReportAsync(TimesheetReportRequest request, CancellationToken cancellationToken = default)
+    {
+        var scope = await ReportScopeAsync(request, cancellationToken);
+        var projectIds = scope.Projects.Select(project => project.ProjectId).ToList();
+        var projectsById = scope.Projects.ToDictionary(project => project.ProjectId);
+
+        var logs = await _timesheetProjectRepository.GetReportTimeLogsAsync(
+            request.OrgId, projectIds, request.UserId, scope.FromDate, scope.ToDate, cancellationToken);
+
+        if (logs.Count == 0)
+        {
+            throw new NotFoundException(ReportNothingLoggedMessage(scope));
+        }
+
+        var submissions = await _timesheetProjectRepository.GetReportSubmissionsAsync(
+            request.OrgId, projectIds, request.UserId, scope.FromDate, scope.ToDate, cancellationToken);
+
+        // One submission per user + project + sheet code; the lowest id wins if
+        // the database ever holds two.
+        var submissionByKey = submissions
+            .GroupBy(submission => (submission.UserId, submission.ProjectId, submission.SheetSubmissionCode))
+            .ToDictionary(group => group.Key, group => group.OrderBy(submission => submission.TimesheetProjectSubmissionId).First());
+
+        var userIds = logs.Select(log => log.UserId)
+            .Concat(submissions.Select(submission => submission.ApprovedBy ?? 0))
+            .Concat(submissions.Select(submission => submission.RejectedBy ?? 0))
+            .Where(id => id > 0)
+            .Distinct()
+            .ToList();
+
+        var users = (await _timesheetProjectRepository.GetReportUsersAsync(userIds, cancellationToken))
+            .ToDictionary(user => user.UserId);
+
+        var employees = logs
+            .GroupBy(log => log.UserId)
+            .Select(byUser =>
+            {
+                var projects = byUser
+                    .GroupBy(log => log.ProjectId)
+                    .Select(byProject =>
+                    {
+                        var project = projectsById[byProject.Key];
+
+                        var sheets = byProject
+                            .GroupBy(log => log.SheetSubmissionCode)
+                            .Select(bySheet => BuildReportSheet(
+                                project,
+                                bySheet.ToList(),
+                                submissionByKey.TryGetValue((byUser.Key, byProject.Key, bySheet.Key), out var submission) ? submission : null,
+                                users))
+                            .OrderBy(sheet => sheet.PeriodStart)
+                            .ThenBy(sheet => sheet.SheetCode, StringComparer.Ordinal)
+                            .ToList();
+
+                        return new LoggedTimeProject
+                        {
+                            Code = project.Code,
+                            Name = ReportProjectName(project),
+                            ClientName = project.ClientName,
+                            SubmissionFrequencyName = ReportFrequencyName(project.SubmissionFrequency),
+                            Sheets = sheets,
+                            TotalHours = sheets.Sum(sheet => sheet.TotalHours),
+                            DaysLogged = byProject.Select(log => log.LogDate.Date).Distinct().Count(),
+                        };
+                    })
+                    .OrderBy(project => project.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                var user = users.TryGetValue(byUser.Key, out var found) ? found : null;
+
+                return new LoggedTimeEmployee
+                {
+                    UserId = byUser.Key,
+                    Name = user?.Name ?? $"User {byUser.Key}",
+                    Email = user?.Email ?? string.Empty,
+                    Projects = projects,
+                    TotalHours = projects.Sum(project => project.TotalHours),
+                    DaysLogged = byUser.Select(log => log.LogDate.Date).Distinct().Count(),
+                    SheetCount = projects.Sum(project => project.Sheets.Count),
+                    EntryCount = byUser.Count(),
+                };
+            })
+            .OrderBy(employee => employee.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var allSheets = employees.SelectMany(employee => employee.Projects).SelectMany(project => project.Sheets).ToList();
+
+        var statusOrder = new List<string>
+        {
+            ProjectSheetStatus.NameOf(Constants.TimesheetProjectSubmission.Status.Approved),
+            ProjectSheetStatus.NameOf(Constants.TimesheetProjectSubmission.Status.Submitted),
+            ProjectSheetStatus.NameOf(Constants.TimesheetProjectSubmission.Status.Rejected),
+            ReportNotSubmitted,
+        };
+
+        // Any other status the data holds (Pending, say) is shown too, after
+        // the four every report carries.
+        statusOrder.AddRange(allSheets.Select(sheet => sheet.Status).Distinct().Where(status => !statusOrder.Contains(status)));
+
+        var report = new LoggedTimeReport
+        {
+            Header = await ReportHeaderAsync(scope, request, cancellationToken),
+            Employees = employees,
+            TotalHours = employees.Sum(employee => employee.TotalHours),
+            ProjectCount = logs.Select(log => log.ProjectId).Distinct().Count(),
+            SheetCount = allSheets.Count,
+            EntryCount = logs.Count,
+            StatusTotals = statusOrder
+                .Select(status => new LoggedTimeStatusTotal
+                {
+                    Status = status,
+                    Hours = allSheets.Where(sheet => sheet.Status == status).Sum(sheet => sheet.TotalHours),
+                    SheetCount = allSheets.Count(sheet => sheet.Status == status),
+                })
+                .ToList(),
+        };
+
+        var document = LoggedTimeReportHtml.Build(report);
+
+        return await PrintReportAsync("logged-time-report", scope, document, cancellationToken);
+    }
+
+    private static LoggedTimeSheet BuildReportSheet(
+        ReportProjectRow project,
+        IReadOnlyList<ReportTimeLogRow> logs,
+        ReportSubmissionRow? submission,
+        IReadOnlyDictionary<int, ReportUserRow> users)
+    {
+        var firstLog = logs.Min(log => log.LogDate).Date;
+        var lastLog = logs.Max(log => log.LogDate).Date;
+
+        // The submission row holds the period. Without one, the period is worked
+        // out from the project's start date and frequency, as the time log
+        // itself does; a project missing either shows the logged days' range.
+        DateTime periodStart, periodEnd;
+
+        if (submission is not null)
+        {
+            (periodStart, periodEnd) = (submission.PeriodStartDate.Date, submission.PeriodEndDate.Date);
+        }
+        else if (project.StartDate is { } projectStart
+                 && project.SubmissionFrequency is { } frequency
+                 && ProjectSubmissionPeriod.Frequencies.Contains(frequency))
+        {
+            (periodStart, periodEnd) = ProjectSubmissionPeriod.ClippedBlockOf(firstLog, projectStart, project.EndDate, frequency);
+        }
+        else
+        {
+            (periodStart, periodEnd) = (firstLog, lastLog);
+        }
+
+        var status = submission is null ? ReportNotSubmitted : ProjectSheetStatus.NameOf(submission.StatusId);
+
+        var entries = logs
+            .OrderBy(log => log.LogDate)
+            .ThenBy(log => log.TimesheetProjectTimeLogId)
+            .Select(log => new LoggedTimeEntry
+            {
+                LogDate = log.LogDate.Date,
+                Mode = log.IsLoggedFromMobile == 1 ? "Mobile"
+                    : log.IsRemoteLog == true ? "Remote"
+                    : log.IsRemoteLog == false ? "Office"
+                    : null,
+                Description = log.Description,
+                Hours = log.HoursLogged,
+            })
+            .ToList();
+
+        return new LoggedTimeSheet
+        {
+            SheetCode = logs[0].SheetSubmissionCode,
+            SheetId = submission?.TimesheetProjectSubmissionId,
+            Status = status,
+            PeriodStart = periodStart,
+            PeriodEnd = periodEnd,
+            ActionText = ReportSheetActionText(submission, users),
+            RejectionReason = submission?.StatusId == Constants.TimesheetProjectSubmission.Status.Rejected
+                ? submission.RejectionReason
+                : null,
+            Entries = entries,
+            TotalHours = entries.Sum(entry => entry.Hours),
+        };
+    }
+
+    private static string ReportSheetActionText(ReportSubmissionRow? submission, IReadOnlyDictionary<int, ReportUserRow> users)
+    {
+        if (submission is null)
+        {
+            return "Not yet submitted";
+        }
+
+        string NameOf(int? userId) =>
+            userId is { } id && users.TryGetValue(id, out var user) ? user.Name : "—";
+
+        return submission.StatusId switch
+        {
+            Constants.TimesheetProjectSubmission.Status.Approved when submission.IsAutoApprove == Constants.TimesheetProjectSubmission.AutoApprove.Yes =>
+                $"Auto-approved by system · {ReportFormat.Date(submission.ApprovedDate)}",
+            Constants.TimesheetProjectSubmission.Status.Approved =>
+                $"Approved by {NameOf(submission.ApprovedBy)} · {ReportFormat.Date(submission.ApprovedDate)}",
+            Constants.TimesheetProjectSubmission.Status.Rejected =>
+                $"Rejected by {NameOf(submission.RejectedBy)} · {ReportFormat.Date(submission.RejectedDate)}",
+            Constants.TimesheetProjectSubmission.Status.Submitted =>
+                $"Submitted {ReportFormat.Date(submission.SubmittedDate)} · awaiting approval",
+            _ => ProjectSheetStatus.NameOf(submission.StatusId),
+        };
+    }
+
+    // ======================================================== Overtime Report ==
+
+    public async Task<TimesheetReportFile> GetOvertimeReportAsync(TimesheetReportRequest request, CancellationToken cancellationToken = default)
+    {
+        var scope = await ReportScopeAsync(request, cancellationToken);
+        var projectIds = scope.Projects.Select(project => project.ProjectId).ToList();
+
+        // The filters choose WHO is reported: anyone who logged time on a
+        // project they select. Expected hours belong to the person, not to a
+        // project, so each person's logged hours then count every project of
+        // the organisation - otherwise filtering by one project would make
+        // everyone look under their hours.
+        var filteredLogs = await _timesheetProjectRepository.GetReportTimeLogsAsync(
+            request.OrgId, projectIds, request.UserId, scope.FromDate, scope.ToDate, cancellationToken);
+
+        if (filteredLogs.Count == 0)
+        {
+            throw new NotFoundException(ReportNothingLoggedMessage(scope));
+        }
+
+        var userIds = filteredLogs.Select(log => log.UserId).Distinct().ToList();
+
+        var dayLogs = await _timesheetProjectRepository.GetReportUserDailyHoursAsync(
+            request.OrgId, userIds, scope.FromDate, scope.ToDate, cancellationToken);
+
+        var schedules = (await _timesheetProjectRepository.GetReportWorkSchedulesAsync(request.OrgId, userIds, cancellationToken))
+            .GroupBy(schedule => schedule.UserId)
+            .ToDictionary(group => group.Key, group => group.First());
+
+        var approvedLeaveStatus = await _timesheetProjectRepository.GetLeaveStatusValueAsync(LeaveStatusApprovedText, cancellationToken);
+
+        if (approvedLeaveStatus is null)
+        {
+            _logger.LogWarning(
+                "dbo.TimesheetLeaveStatus_Lookup has no '{Status}' row; the overtime report counts no leave.",
+                LeaveStatusApprovedText);
+        }
+
+        var leaves = approvedLeaveStatus is { } approved
+            ? await _timesheetProjectRepository.GetReportLeavesAsync(request.OrgId, userIds, approved, scope.FromDate, scope.ToDate, cancellationToken)
+            : Array.Empty<ReportLeaveRow>();
+
+        // Only organisation-wide holidays count against a person: a holiday set
+        // for one client or project does not take a day off the whole week.
+        var holidays = (await _timesheetProjectRepository.GetHolidaysForOrganizationsAsync(new[] { request.OrgId }, scope.FromDate, scope.ToDate, cancellationToken))
+            .Where(holiday => holiday.ProjectId is null && holiday.ClientId is null && holiday.HolidayDate is not null)
+            .ToList();
+
+        var users = (await _timesheetProjectRepository.GetReportUsersAsync(userIds, cancellationToken)).ToDictionary(user => user.UserId);
+        var projectNames = scope.AllProjects.ToDictionary(project => project.ProjectId);
+        var logsByUser = dayLogs.ToLookup(log => log.UserId);
+        var leavesByUser = leaves.ToLookup(leave => leave.UserId);
+
+        var employees = new List<OvertimeEmployee>();
+        var withoutSetup = 0;
+
+        foreach (var userId in userIds)
+        {
+            if (!schedules.TryGetValue(userId, out var schedule)
+                || schedule.MaxTimeInHrs is not { } dailyTime
+                || dailyTime <= TimeSpan.Zero
+                || schedule.StartDay is not { } startDay
+                || schedule.EndDay is not { } endDay
+                || startDay is < 1 or > 7
+                || endDay is < 1 or > 7)
+            {
+                withoutSetup++;
+                continue;
+            }
+
+            var user = users.TryGetValue(userId, out var found) ? found : null;
+
+            employees.Add(BuildReportOvertimeEmployee(
+                userId,
+                user,
+                schedule,
+                (decimal)dailyTime.TotalHours,
+                startDay,
+                endDay,
+                scope,
+                holidays
+                    .Where(holiday => holiday.CountryId is null || holiday.CountryId == schedule.CountryId)
+                    .Select(holiday => holiday.HolidayDate!.Value.Date)
+                    .ToHashSet(),
+                leavesByUser[userId].ToList(),
+                logsByUser[userId].ToList(),
+                projectNames));
+        }
+
+        if (employees.Count == 0)
+        {
+            throw new NotFoundException(
+                $"None of the employees who logged time between {ReportFormat.Date(scope.FromDate)} and {ReportFormat.Date(scope.ToDate)} " +
+                "has a timesheet setup (daily hours and working week), so their expected hours cannot be worked out.");
+        }
+
+        if (employees.All(employee => employee.ExtraHours <= 0))
+        {
+            throw new NotFoundException(
+                $"No employee logged more than their expected hours between {ReportFormat.Date(scope.FromDate)} and {ReportFormat.Date(scope.ToDate)} " +
+                "for the selected filters.");
+        }
+
+        var report = new OvertimeReport
+        {
+            Header = await ReportHeaderAsync(scope, request, cancellationToken),
+            Employees = employees
+                .Where(employee => employee.ExtraHours > 0)
+                .OrderByDescending(employee => employee.ExtraHours)
+                .ThenBy(employee => employee.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList(),
+            EmployeesInScope = employees.Count,
+            EmployeesWithoutSetup = withoutSetup,
+            Holidays = holidays
+                .GroupBy(holiday => holiday.HolidayDate!.Value.Date)
+                .OrderBy(group => group.Key)
+                .Select(group => new OvertimeHoliday { Date = group.Key, Description = group.First().Description })
+                .ToList(),
+        };
+
+        var document = OvertimeReportHtml.Build(report);
+
+        return await PrintReportAsync("overtime-report", scope, document, cancellationToken);
+    }
+
+    private static OvertimeEmployee BuildReportOvertimeEmployee(
+        int userId,
+        ReportUserRow? user,
+        ReportWorkScheduleRow schedule,
+        decimal dailyHours,
+        int startDay,
+        int endDay,
+        ReportScope scope,
+        IReadOnlySet<DateTime> holidayDates,
+        IReadOnlyList<ReportLeaveRow> leaves,
+        IReadOnlyList<ReportTimeLogRow> logs,
+        IReadOnlyDictionary<int, ReportProjectRow> projects)
+    {
+        var workingDayIds = ReportWorkingDayIds(startDay, endDay);
+        var loggedByDay = logs.ToLookup(log => log.LogDate.Date);
+        var days = new List<OvertimeDay>();
+        var extraByProject = new Dictionary<int, decimal>();
+
+        for (var date = scope.FromDate; date <= scope.ToDate; date = date.AddDays(1))
+        {
+            var leaveShare = ReportLeaveShareOn(date, leaves);
+            var isWorkingWeekday = workingDayIds.Contains(ReportIsoDayId(date));
+
+            var dayType = holidayDates.Contains(date) ? "holiday"
+                : !isWorkingWeekday ? "weekend"
+                : leaveShare > 0 ? "leave"
+                : "work";
+
+            // Half a day of leave leaves half a day expected.
+            var expected = dayType == "work" ? dailyHours
+                : dayType == "leave" ? dailyHours * (1 - leaveShare)
+                : 0;
+
+            var dayLogs = loggedByDay[date].ToList();
+            var logged = (decimal)dayLogs.Sum(log => log.HoursLogged);
+
+            days.Add(new OvertimeDay
+            {
+                Date = date,
+                DayType = dayType,
+                ExpectedHours = expected,
+                LoggedHours = logged,
+            });
+
+            // A day's extra hours are shared across that day's projects in
+            // proportion to the hours logged on each.
+            if (logged > expected && logged > 0)
+            {
+                foreach (var log in dayLogs)
+                {
+                    extraByProject[log.ProjectId] = extraByProject.GetValueOrDefault(log.ProjectId)
+                                                    + (logged - expected) * log.HoursLogged / logged;
+                }
+            }
+        }
+
+        var expectedHours = days.Sum(day => day.ExpectedHours);
+        var loggedHours = days.Sum(day => day.LoggedHours);
+        var extraHours = loggedHours - expectedHours;
+
+        return new OvertimeEmployee
+        {
+            UserId = userId,
+            Name = user?.Name ?? $"User {userId}",
+            Email = user?.Email ?? string.Empty,
+            ContractType = schedule.ContractType switch
+            {
+                Constants.TimesheetMasterSetup.ContractType.FullTime => "Full time",
+                Constants.TimesheetMasterSetup.ContractType.PartTime => "Part time",
+                _ => null,
+            },
+            DailyExpectedHours = dailyHours,
+            WorkingWeek = $"{ReportShortDayName(startDay)}–{ReportShortDayName(endDay)}",
+            Days = days,
+            ExtraByProject = extraByProject
+                .Where(pair => pair.Value > 0)
+                .OrderByDescending(pair => pair.Value)
+                .Select(pair => new OvertimeProjectShare
+                {
+                    Code = projects.TryGetValue(pair.Key, out var project) ? project.Code : pair.Key.ToString(CultureInfo.InvariantCulture),
+                    Name = projects.TryGetValue(pair.Key, out var named) ? ReportProjectName(named) : $"Project {pair.Key}",
+                    ExtraHours = pair.Value,
+                })
+                .ToList(),
+            ExpectedHours = expectedHours,
+            LoggedHours = loggedHours,
+            ExtraHours = extraHours,
+            ExtraPercent = expectedHours > 0 ? extraHours / expectedHours * 100 : 0,
+            WorkingDays = days.Count(day => day.DayType == "work"),
+        };
+    }
+
+    /// <summary>
+    /// The <c>dbo.DayMaster_Lookup</c> day ids from StartDay to EndDay,
+    /// wrapping past Sunday for a week such as Sunday to Thursday.
+    /// </summary>
+    private static IReadOnlySet<int> ReportWorkingDayIds(int startDay, int endDay)
+    {
+        var ids = new HashSet<int>();
+
+        for (var day = startDay; ; day = day % 7 + 1)
+        {
+            ids.Add(day);
+
+            if (day == endDay || ids.Count == 7)
+            {
+                return ids;
+            }
+        }
+    }
+
+    /// <summary>1 = Monday ... 7 = Sunday, as <c>dbo.DayMaster_Lookup</c> numbers them.</summary>
+    private static int ReportIsoDayId(DateTime date) => ((int)date.DayOfWeek + 6) % 7 + 1;
+
+    private static string ReportShortDayName(int dayId) =>
+        new[] { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" }[dayId - 1];
+
+    /// <summary>
+    /// How much of the day is on approved leave: 1 for a full day, the
+    /// application's <c>NoofDays</c> for a single day shorter than one.
+    /// </summary>
+    private static decimal ReportLeaveShareOn(DateTime date, IReadOnlyList<ReportLeaveRow> leaves)
+    {
+        decimal share = 0;
+
+        foreach (var leave in leaves)
+        {
+            if (date < leave.StartDate.Date || date > leave.EndDate.Date)
+            {
+                continue;
+            }
+
+            var dayShare = leave.StartDate.Date == leave.EndDate.Date && leave.NoOfDays is > 0 and < 1
+                ? leave.NoOfDays.Value
+                : 1;
+
+            share = Math.Max(share, dayShare);
+        }
+
+        return share;
+    }
+
+    // ========================================================== Budget Report ==
+
+    public async Task<TimesheetReportFile> GetBudgetReportAsync(TimesheetReportRequest request, CancellationToken cancellationToken = default)
+    {
+        var scope = await ReportScopeAsync(request, cancellationToken);
+        var projectIds = scope.Projects.Select(project => project.ProjectId).ToList();
+
+        var lines = (await _timesheetProjectRepository.GetReportBudgetLinesAsync(projectIds, cancellationToken)).ToLookup(line => line.ProjectId);
+
+        var members = (await _timesheetProjectRepository.GetReportProjectMembersAsync(projectIds, cancellationToken))
+            .GroupBy(member => (member.ProjectId, member.UserId))
+            .ToDictionary(group => group.Key, group => group.First());
+
+        var monthlyHours = await _timesheetProjectRepository.GetReportMonthlyHoursAsync(request.OrgId, projectIds, scope.ToDate, cancellationToken);
+        var periodHours = await _timesheetProjectRepository.GetReportHoursAsync(request.OrgId, projectIds, scope.FromDate, scope.ToDate, cancellationToken);
+
+        var weekendSetups = await _timesheetProjectRepository.GetWeekendSetupsForOrganizationsAsync(new[] { request.OrgId }, cancellationToken);
+        var holidays = await _timesheetProjectRepository.GetHolidaysForOrganizationsAsync(new[] { request.OrgId }, scope.FromDate, scope.ToDate, cancellationToken);
+
+        var userIds = members.Keys.Select(key => key.UserId)
+            .Concat(monthlyHours.Select(row => row.UserId))
+            .Distinct()
+            .ToList();
+
+        var users = (await _timesheetProjectRepository.GetReportUsersAsync(userIds, cancellationToken)).ToDictionary(user => user.UserId);
+
+        var monthlyByProject = monthlyHours.ToLookup(row => row.ProjectId);
+        var periodByProject = periodHours.ToLookup(row => row.ProjectId);
+
+        var projects = scope.Projects
+            .Select(project => BuildReportBudgetProject(
+                project,
+                request,
+                scope,
+                lines[project.ProjectId].ToList(),
+                members.Where(pair => pair.Key.ProjectId == project.ProjectId).Select(pair => pair.Value).ToList(),
+                monthlyByProject[project.ProjectId].ToList(),
+                periodByProject[project.ProjectId].ToList(),
+                ProjectWorkingCalendar.For(request.OrgId, project.ProjectId, project.ClientId, null, weekendSetups, holidays),
+                users))
+            .OrderByDescending(project => project.Budget)
+            .ThenBy(project => project.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (projects.Count == 0)
+        {
+            throw new NotFoundException("No project matches the selected filters.");
+        }
+
+        if (projects.All(project => project.Budget <= 0 && project.HoursToDate == 0))
+        {
+            throw new NotFoundException(
+                $"No budget or logged time was found for the selected projects up to {ReportFormat.Date(scope.ToDate)}.");
+        }
+
+        var symbols = projects.Select(project => project.CurrencySymbol).Distinct().ToList();
+
+        var report = new BudgetReport
+        {
+            Header = await ReportHeaderAsync(scope, request, cancellationToken),
+            Projects = projects,
+            CommonCurrencySymbol = symbols.Count == 1 ? symbols[0] : null,
+        };
+
+        var document = BudgetReportHtml.Build(report);
+
+        return await PrintReportAsync("budget-report", scope, document, cancellationToken);
+    }
+
+    private static BudgetProject BuildReportBudgetProject(
+        ReportProjectRow project,
+        TimesheetReportRequest request,
+        ReportScope scope,
+        IReadOnlyList<ReportBudgetLineRow> lines,
+        IReadOnlyList<ReportProjectMemberRow> members,
+        IReadOnlyList<ReportHoursRow> monthlyHours,
+        IReadOnlyList<ReportHoursRow> periodHours,
+        ProjectWorkingCalendar calendar,
+        IReadOnlyDictionary<int, ReportUserRow> users)
+    {
+        var rateByUser = members.ToDictionary(member => member.UserId);
+
+        decimal CostRateOf(int userId) =>
+            rateByUser.TryGetValue(userId, out var member) ? member.CostRate ?? 0 : 0;
+
+        // Working days of the report period that fall inside the project's own
+        // dates, on the project's calendar (weekends and holidays excluded).
+        var periodStart = project.StartDate is { } start && start.Date > scope.FromDate ? start.Date : scope.FromDate;
+        var periodEnd = project.EndDate is { } end && end.Date < scope.ToDate ? end.Date : scope.ToDate;
+        var workingDays = 0;
+
+        for (var date = periodStart; date <= periodEnd; date = date.AddDays(1))
+        {
+            if (calendar.IsWorkingDay(date))
+            {
+                workingDays++;
+            }
+        }
+
+        // The whole project's spend, month by month, from its first logged
+        // month (or its start, if earlier) to the report's last month.
+        var spendByMonth = monthlyHours
+            .GroupBy(row => new DateTime(row.Year, row.Month, 1))
+            .ToDictionary(group => group.Key, group => group.Sum(row => row.Hours * CostRateOf(row.UserId)));
+
+        var lastMonth = new DateTime(scope.ToDate.Year, scope.ToDate.Month, 1);
+        var firstMonth = spendByMonth.Keys.DefaultIfEmpty(lastMonth).Min();
+
+        if (project.StartDate is { } projectStart && new DateTime(projectStart.Year, projectStart.Month, 1) < firstMonth)
+        {
+            firstMonth = new DateTime(projectStart.Year, projectStart.Month, 1);
+        }
+
+        var months = new List<BudgetMonth>();
+
+        for (var month = firstMonth; month <= lastMonth; month = month.AddMonths(1))
+        {
+            months.Add(new BudgetMonth { Month = month, Spend = spendByMonth.GetValueOrDefault(month) });
+        }
+
+        var usedToDate = spendByMonth.Values.Sum();
+        var hoursToDate = (decimal)monthlyHours.Sum(row => row.Hours);
+
+        var toDateByUser = monthlyHours
+            .GroupBy(row => row.UserId)
+            .ToDictionary(group => group.Key, group => group.Sum(row => row.Hours));
+
+        var periodByUser = periodHours.ToDictionary(row => row.UserId, row => row.Hours);
+
+        // Everyone assigned to the project, plus anyone who logged on it
+        // without an assignment (they have no cost rate, and the report says so).
+        var memberRows = rateByUser.Keys
+            .Union(toDateByUser.Keys)
+            .Where(userId => request.UserId is null || userId == request.UserId)
+            .Select(userId =>
+            {
+                rateByUser.TryGetValue(userId, out var member);
+                var costRate = member?.CostRate ?? 0;
+                var planned = (decimal)((member?.MaxLogHoursPerDay ?? 0) * workingDays);
+                var logged = (decimal)periodByUser.GetValueOrDefault(userId);
+                var user = users.TryGetValue(userId, out var found) ? found : null;
+
+                return new BudgetMember
+                {
+                    UserId = userId,
+                    Name = user?.Name ?? $"User {userId}",
+                    Email = user?.Email ?? string.Empty,
+                    CostRate = costRate,
+                    HasCostRate = member?.CostRate is not null,
+                    MaxHoursPerDay = member?.MaxLogHoursPerDay,
+                    PlannedHours = planned,
+                    Expected = planned * costRate,
+                    LoggedHours = logged,
+                    Used = logged * costRate,
+                    Billable = logged * (member?.BillRate ?? 0),
+                    UsedToDate = toDateByUser.GetValueOrDefault(userId) * costRate,
+                };
+            })
+            .OrderByDescending(member => member.Used)
+            .ThenBy(member => member.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        // The budget is the sum of the project's budget lines; a project with no
+        // lines falls back to dbo.TimesheetProject.TotalBudget.
+        var budget = lines.Count > 0 ? lines.Sum(line => line.AllocatedAmount) : project.TotalBudget ?? 0;
+
+        decimal? elapsedPercent = null;
+        decimal? forecast = null;
+
+        if (project.StartDate is { } timelineStart && project.EndDate is { } timelineEnd && timelineEnd.Date >= timelineStart.Date)
+        {
+            var totalDays = (decimal)((timelineEnd.Date - timelineStart.Date).TotalDays + 1);
+            var elapsedDays = (decimal)((scope.ToDate - timelineStart.Date).TotalDays + 1);
+
+            elapsedPercent = Math.Clamp(elapsedDays / totalDays * 100, 0, 100);
+            forecast = elapsedPercent > 0 ? usedToDate / (elapsedPercent.Value / 100) : null;
+        }
+
+        var usedPercent = budget > 0 ? usedToDate / budget * 100 : 0;
+
+        var health = budget <= 0 ? "no-budget"
+            : usedToDate > budget ? "over-budget"
+            : forecast is { } projected && projected > budget * 1.03m ? "at-risk"
+            : elapsedPercent is > 0 && usedPercent / elapsedPercent.Value < 0.6m ? "under-utilised"
+            : "on-track";
+
+        return new BudgetProject
+        {
+            Code = project.Code,
+            Name = ReportProjectName(project),
+            ClientName = project.ClientName,
+            StatusName = project.StatusName,
+            StartDate = project.StartDate,
+            EndDate = project.EndDate,
+            CurrencySymbol = project.CurrencySymbol ?? string.Empty,
+            Lines = lines
+                .Select(line => new BudgetLine
+                {
+                    Category = string.IsNullOrWhiteSpace(line.CategoryName) ? "Uncategorised" : line.CategoryName,
+                    Hours = line.AllocatedHours,
+                    Rate = line.HourlyRate,
+                    Amount = line.AllocatedAmount,
+                })
+                .ToList(),
+            Members = memberRows,
+            Months = months,
+            Budget = budget,
+            BudgetHours = lines.Sum(line => line.AllocatedHours),
+            UsedToDate = usedToDate,
+            HoursToDate = hoursToDate,
+            PeriodExpected = memberRows.Sum(member => member.Expected),
+            PeriodUsed = memberRows.Sum(member => member.Used),
+            PeriodBillable = memberRows.Sum(member => member.Billable),
+            PeriodHours = memberRows.Sum(member => member.LoggedHours),
+            PeriodPlannedHours = memberRows.Sum(member => member.PlannedHours),
+            PeriodWorkingDays = workingDays,
+            ElapsedPercent = elapsedPercent,
+            Forecast = forecast,
+            Health = health,
+        };
+    }
+
+    // ================================================================ shared ==
+
+    /// <summary>
+    /// Checks the request against the database - the organisation, project and
+    /// user exist and belong together - and reads the organisation's projects.
+    /// </summary>
+    private async Task<ReportScope> ReportScopeAsync(TimesheetReportRequest request, CancellationToken cancellationToken)
+    {
+        ValidateReportRequest(request);
+
+        var organizationName = await _timesheetProjectRepository.GetReportOrganizationNameAsync(request.OrgId, cancellationToken)
+            ?? throw new NotFoundException($"Organisation '{request.OrgId}' was not found.");
+
+        var allProjects = await _timesheetProjectRepository.GetReportProjectsAsync(request.OrgId, null, null, cancellationToken);
+
+        if (request.ProjectId is { } projectId && allProjects.All(project => project.ProjectId != projectId))
+        {
+            throw new NotFoundException($"Project '{projectId}' was not found in organisation '{request.OrgId}'.");
+        }
+
+        if (request.UserId is { } userId
+            && !await _timesheetProjectRepository.ReportUserBelongsToOrganizationAsync(userId, request.OrgId, cancellationToken))
+        {
+            throw new NotFoundException($"User '{userId}' was not found in organisation '{request.OrgId}'.");
+        }
+
+        var projects = allProjects
+            .Where(project => (request.ProjectId is null || project.ProjectId == request.ProjectId)
+                              && (request.SubmissionType is null || project.SubmissionFrequency == request.SubmissionType))
+            .ToList();
+
+        return new ReportScope(
+            organizationName,
+            request.FromDate!.Value.Date,
+            request.ToDate!.Value.Date,
+            allProjects,
+            projects);
+    }
+
+    private async Task<ReportHeader> ReportHeaderAsync(ReportScope scope, TimesheetReportRequest request, CancellationToken cancellationToken)
+    {
+        var filters = new List<string>();
+
+        filters.Add(request.ProjectId is { } projectId
+            ? $"Project: {ReportProjectName(scope.AllProjects.First(project => project.ProjectId == projectId))}"
+            : "All projects");
+
+        if (request.UserId is { } userId)
+        {
+            var user = (await _timesheetProjectRepository.GetReportUsersAsync(new[] { userId }, cancellationToken)).FirstOrDefault();
+            filters.Add($"Employee: {user?.Name ?? $"User {userId}"}");
+        }
+        else
+        {
+            filters.Add("All employees");
+        }
+
+        filters.Add(request.SubmissionType is { } type
+            ? $"Submission: {ReportFrequencyName(type)}"
+            : "All submission types");
+
+        return new ReportHeader
+        {
+            OrganizationId = request.OrgId,
+            OrganizationName = scope.OrganizationName,
+            FromDate = scope.FromDate,
+            ToDate = scope.ToDate,
+            GeneratedAtUtc = _dateTimeProvider.UtcNow,
+            Filters = filters,
+        };
+    }
+
+    private async Task<TimesheetReportFile> PrintReportAsync(
+        string reportName,
+        ReportScope scope,
+        ReportDocument document,
+        CancellationToken cancellationToken)
+    {
+        var content = await _pdfRenderer.RenderAsync(document.Html, document.HeaderTemplate, document.FooterTemplate, cancellationToken);
+
+        return new TimesheetReportFile
+        {
+            FileName = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{reportName}_{scope.FromDate:yyyyMMdd}-{scope.ToDate:yyyyMMdd}.pdf"),
+            Content = content,
+        };
+    }
+
+    private static string ReportProjectName(ReportProjectRow project) =>
+        string.IsNullOrWhiteSpace(project.ProjectName) ? project.Code : project.ProjectName;
+
+    private static string? ReportFrequencyName(int? frequency) => frequency switch
+    {
+        Constants.TimesheetProject.SubmissionFrequency.Weekly => "Weekly",
+        Constants.TimesheetProject.SubmissionFrequency.FifteenDays => "Every 15 days",
+        Constants.TimesheetProject.SubmissionFrequency.Monthly => "Monthly",
+        _ => null,
+    };
+
+    /// <summary>What a request resolved to: the organisation, its dates and the projects it selects.</summary>
+    private sealed record ReportScope(
+        string OrganizationName,
+        DateTime FromDate,
+        DateTime ToDate,
+        IReadOnlyList<ReportProjectRow> AllProjects,
+        IReadOnlyList<ReportProjectRow> Projects);
+
+    /// <summary>What a report answers when the filters select no time log at all.</summary>
+    private static string ReportNothingLoggedMessage(ReportScope scope) =>
+        $"No time was logged between {ReportFormat.Date(scope.FromDate)} and {ReportFormat.Date(scope.ToDate)} for the selected filters.";
+
+    /// <summary>The status a report shows for a sheet with no submission row.</summary>
+    private const string ReportNotSubmitted = "Not submitted";
+
+    /// <summary>The longest range one report may cover; past a year the PDF stops being readable.</summary>
+    private const int ReportMaximumRangeInDays = 366;
+
+    /// <summary>
+    /// Shape of a report request, checked before anything is read: an
+    /// organisation, a date range that runs forwards and is not too long, and
+    /// well-formed optional filters.
+    /// </summary>
+    private static void ValidateReportRequest(TimesheetReportRequest request)
+    {
+        var failures = new Dictionary<string, string[]>();
+
+        if (request.OrgId <= 0)
+        {
+            failures[nameof(TimesheetReportRequest.OrgId)] = new[] { "OrgId is required and must be greater than 0." };
+        }
+
+        if (request.FromDate is null)
+        {
+            failures[nameof(TimesheetReportRequest.FromDate)] = new[] { "FromDate is required." };
+        }
+
+        if (request.ToDate is null)
+        {
+            failures[nameof(TimesheetReportRequest.ToDate)] = new[] { "ToDate is required." };
+        }
+        else if (request.FromDate is { } fromDate)
+        {
+            if (request.ToDate.Value.Date < fromDate.Date)
+            {
+                failures[nameof(TimesheetReportRequest.ToDate)] = new[] { "ToDate must not be earlier than FromDate." };
+            }
+            else if (request.ToDate.Value.Date > fromDate.Date.AddDays(ReportMaximumRangeInDays - 1))
+            {
+                failures[nameof(TimesheetReportRequest.ToDate)] = new[] { $"A report can cover at most {ReportMaximumRangeInDays} days." };
+            }
+        }
+
+        if (request.ProjectId is <= 0)
+        {
+            failures[nameof(TimesheetReportRequest.ProjectId)] = new[] { "ProjectId must be greater than 0 when given." };
+        }
+
+        if (request.UserId is <= 0)
+        {
+            failures[nameof(TimesheetReportRequest.UserId)] = new[] { "UserId must be greater than 0 when given." };
+        }
+
+        if (request.SubmissionType is { } submissionType
+            && submissionType != Constants.TimesheetProject.SubmissionFrequency.Weekly
+            && submissionType != Constants.TimesheetProject.SubmissionFrequency.Monthly)
+        {
+            failures[nameof(TimesheetReportRequest.SubmissionType)] = new[] { "SubmissionType must be 1 (Weekly) or 3 (Monthly) when given." };
+        }
+
+        if (failures.Count > 0)
+        {
+            throw new ValidationException(failures);
+        }
     }
 }

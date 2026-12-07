@@ -28,6 +28,7 @@ public static class OptionsRegistrationExtensions
         services.AddValidatedOptions<WelcomeEmailSettings>(configuration, WelcomeEmailSettings.SectionName);
         services.AddValidatedOptions<AutoApproveSettings>(configuration, AutoApproveSettings.SectionName);
         services.AddValidatedOptions<DefaultPasswordSettings>(configuration, DefaultPasswordSettings.SectionName);
+        services.AddValidatedOptions<PdfSettings>(configuration, PdfSettings.SectionName);
 
         return services;
     }

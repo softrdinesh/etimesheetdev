@@ -1491,4 +1491,81 @@ public class TimesheetProjectController : ControllerBase
     }
 
     #endregion
+
+    #region Reports
+
+    // A successful call answers with the PDF itself (application/pdf, as an
+    // attachment); a failure answers with the usual JSON ApiResponse envelope.
+
+    /// <summary>
+    /// Downloads the <b>Logged Time Report</b>: every employee's logged hours in
+    /// the date range, by project and by sheet (sheet code, Sheet ID, status,
+    /// who approved or rejected it), with each time entry.
+    /// <para>
+    /// <c>orgId</c>, <c>fromDate</c> and <c>toDate</c> are required;
+    /// <c>projectId</c>, <c>userId</c> and <c>submissionType</c>
+    /// (1 = Weekly, 3 = Monthly) narrow the report down.
+    /// </para>
+    /// </summary>
+    /// <response code="200">The report, as a PDF file.</response>
+    /// <response code="400">The payload failed validation.</response>
+    /// <response code="404">The organisation, project or user was not found.</response>
+    [HttpPost("timesheet-download-logged-time-report")]
+    [ProducesResponseType(typeof(FileContentResult), StatusCodes.Status200OK, "application/pdf")]
+    [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> TimesheetDownloadLoggedTimeReport(
+        [FromBody] TimesheetReportRequest request,
+        CancellationToken cancellationToken)
+    {
+        var report = await _timesheetProjectService.GetLoggedTimeReportAsync(request, cancellationToken);
+        return File(report.Content, report.ContentType, report.FileName);
+    }
+
+    /// <summary>
+    /// Downloads the <b>Overtime Report</b>: employees who logged more than
+    /// their expected hours in the date range - expected hours coming from each
+    /// employee's timesheet setup, less weekends, holidays and approved leave.
+    /// <para>
+    /// The filters choose which employees are reported (those who logged time
+    /// on a matching project); their logged hours then count every project,
+    /// because expected hours belong to the person, not to one project.
+    /// </para>
+    /// </summary>
+    /// <response code="200">The report, as a PDF file.</response>
+    /// <response code="400">The payload failed validation.</response>
+    /// <response code="404">The organisation, project or user was not found.</response>
+    [HttpPost("timesheet-download-overtime-report")]
+    [ProducesResponseType(typeof(FileContentResult), StatusCodes.Status200OK, "application/pdf")]
+    [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> TimesheetDownloadOvertimeReport(
+        [FromBody] TimesheetReportRequest request,
+        CancellationToken cancellationToken)
+    {
+        var report = await _timesheetProjectService.GetOvertimeReportAsync(request, cancellationToken);
+        return File(report.Content, report.ContentType, report.FileName);
+    }
+
+    /// <summary>
+    /// Downloads the <b>Project Budget Report</b>: each project's budget against
+    /// its cost to date and in the date range, a forecast at the current pace,
+    /// and each employee's expected and actual cost.
+    /// </summary>
+    /// <response code="200">The report, as a PDF file.</response>
+    /// <response code="400">The payload failed validation.</response>
+    /// <response code="404">The organisation, project or user was not found.</response>
+    [HttpPost("timesheet-download-budget-report")]
+    [ProducesResponseType(typeof(FileContentResult), StatusCodes.Status200OK, "application/pdf")]
+    [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> TimesheetDownloadBudgetReport(
+        [FromBody] TimesheetReportRequest request,
+        CancellationToken cancellationToken)
+    {
+        var report = await _timesheetProjectService.GetBudgetReportAsync(request, cancellationToken);
+        return File(report.Content, report.ContentType, report.FileName);
+    }
+
+    #endregion
 }

@@ -1480,4 +1480,306 @@ public class TimesheetProjectRepository : ITimesheetProjectRepository
         await _db.spc_GetTimesheetUserProjectDetailsMobile
             .FromSqlInterpolated($"EXEC dbo.spc_GetTimesheetUserProjectDetailsMobile @PUserID = {userId}, @POrgID = {organizationId}, @PProjectID = {projectId}, @PFromDate = {fromDate?.Date}, @PToDate = {toDate?.Date}, @PFromUtc = {fromUtc}, @PToUtc = {toUtc}")
             .ToListAsync(cancellationToken);
+
+    // ---- Reports (timesheet-download-*-report) - read-only ----
+
+    public async Task<string?> GetReportOrganizationNameAsync(int organizationId, CancellationToken cancellationToken = default)
+    {
+        var organization = await _db.Organization
+            .AsNoTracking()
+            .Where(row => row.OrganizationId == organizationId)
+            .Select(row => new { row.OrganizationName })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        // An organisation without a name still exists: an empty string, not null.
+        return organization is null ? null : organization.OrganizationName ?? string.Empty;
+    }
+
+    public async Task<IReadOnlyList<ReportProjectRow>> GetReportProjectsAsync(
+        int organizationId,
+        int? projectId,
+        int? submissionFrequency,
+        CancellationToken cancellationToken = default) =>
+        // Client, status and currency are LEFT joins: a project whose client was
+        // deleted, or that has no status or currency, is still reported.
+        await (from project in _db.TimesheetProject.AsNoTracking()
+               where project.OrganizationId == organizationId
+                     && (projectId == null || project.ProjectId == projectId)
+                     && (submissionFrequency == null || project.SubmissionFrequency == submissionFrequency)
+               join client in _db.TimesheetClientSetup.AsNoTracking() on project.ClientId equals client.ClientId into clients
+               from client in clients.DefaultIfEmpty()
+               join status in _db.TimesheetProjectStatus.AsNoTracking() on project.Status equals (int?)status.StatusId into statuses
+               from status in statuses.DefaultIfEmpty()
+               join currency in _db.CountryCurrency_Lookup.AsNoTracking() on project.CurrencyCode equals (int?)currency.CurrencyId into currencies
+               from currency in currencies.DefaultIfEmpty()
+               orderby project.ProjectName, project.ProjectId
+               select new ReportProjectRow
+               {
+                   ProjectId = project.ProjectId,
+                   Code = project.Code,
+                   ProjectName = project.ProjectName,
+                   ClientId = project.ClientId,
+                   ClientName = client == null ? null : client.ClientName,
+                   StartDate = project.StartDate,
+                   EndDate = project.EndDate,
+                   SubmissionFrequency = project.SubmissionFrequency,
+                   TotalBudget = project.TotalBudget,
+                   StatusName = status == null ? null : status.Status,
+                   CurrencySymbol = currency == null ? null : currency.CurrencySymbol,
+                   CurrencyName = currency == null ? null : currency.CurrencyName,
+               })
+            .ToListAsync(cancellationToken);
+
+    public async Task<bool> ReportUserBelongsToOrganizationAsync(int userId, int organizationId, CancellationToken cancellationToken = default) =>
+        await _db.Signup
+            .AsNoTracking()
+            .AnyAsync(user => user.UserId == userId && user.OrganizationId == organizationId, cancellationToken);
+
+    public async Task<IReadOnlyList<ReportUserRow>> GetReportUsersAsync(
+        IReadOnlyCollection<int> userIds,
+        CancellationToken cancellationToken = default) =>
+        userIds.Count == 0
+            ? Array.Empty<ReportUserRow>()
+            : await _db.Signup
+                .AsNoTracking()
+                .Where(user => userIds.Contains(user.UserId))
+                .Select(user => new ReportUserRow
+                {
+                    UserId = user.UserId,
+                    Name = user.Name,
+                    Email = user.Email,
+                })
+                .ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<ReportTimeLogRow>> GetReportTimeLogsAsync(
+        int organizationId,
+        IReadOnlyCollection<int> projectIds,
+        int? userId,
+        DateTime fromDate,
+        DateTime toDate,
+        CancellationToken cancellationToken = default) =>
+        projectIds.Count == 0
+            ? Array.Empty<ReportTimeLogRow>()
+            : await _db.TimesheetProjectTimeLog
+                .AsNoTracking()
+                .Where(log => log.OrganizationId == organizationId
+                              && projectIds.Contains(log.ProjectId)
+                              && (userId == null || log.UserId == userId)
+                              && log.LogDate >= fromDate.Date
+                              && log.LogDate <= toDate.Date)
+                .OrderBy(log => log.LogDate)
+                .ThenBy(log => log.TimesheetProjectTimeLogId)
+                .Select(log => new ReportTimeLogRow
+                {
+                    TimesheetProjectTimeLogId = log.TimesheetProjectTimeLogId,
+                    UserId = log.UserId,
+                    ProjectId = log.ProjectId,
+                    SheetSubmissionCode = log.SheetSubmissionCode,
+                    LogDate = log.LogDate,
+                    HoursLogged = log.HoursLogged,
+                    Description = log.Description,
+                    IsRemoteLog = log.IsRemoteLog,
+                    IsLoggedFromMobile = log.IsLoggedFromMobile,
+                })
+                .ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<ReportSubmissionRow>> GetReportSubmissionsAsync(
+        int organizationId,
+        IReadOnlyCollection<int> projectIds,
+        int? userId,
+        DateTime fromDate,
+        DateTime toDate,
+        CancellationToken cancellationToken = default) =>
+        projectIds.Count == 0
+            ? Array.Empty<ReportSubmissionRow>()
+            : await _db.TimesheetProjectSubmission
+                .AsNoTracking()
+                .Where(submission => submission.OrganizationId == organizationId
+                                     && projectIds.Contains(submission.ProjectId)
+                                     && (userId == null || submission.UserId == userId)
+                                     && submission.PeriodStartDate < toDate.Date.AddDays(1)
+                                     && submission.PeriodEndDate >= fromDate.Date)
+                .Select(submission => new ReportSubmissionRow
+                {
+                    TimesheetProjectSubmissionId = submission.TimesheetProjectSubmissionId,
+                    SheetSubmissionCode = submission.SheetSubmissionCode,
+                    UserId = submission.UserId,
+                    ProjectId = submission.ProjectId,
+                    StatusId = submission.StatusId,
+                    PeriodStartDate = submission.PeriodStartDate,
+                    PeriodEndDate = submission.PeriodEndDate,
+                    SubmittedDate = submission.SubmittedDate,
+                    ApprovedBy = submission.ApprovedBy,
+                    ApprovedDate = submission.ApprovedDate,
+                    RejectedBy = submission.RejectedBy,
+                    RejectedDate = submission.RejectedDate,
+                    RejectionReason = submission.RejectionReason,
+                    IsAutoApprove = submission.IsAutoApprove,
+                })
+                .ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<ReportTimeLogRow>> GetReportUserDailyHoursAsync(
+        int organizationId,
+        IReadOnlyCollection<int> userIds,
+        DateTime fromDate,
+        DateTime toDate,
+        CancellationToken cancellationToken = default) =>
+        userIds.Count == 0
+            ? Array.Empty<ReportTimeLogRow>()
+            // Summed per user, project and day in the database: the overtime
+            // report needs a day's hours, not the individual entries.
+            : await _db.TimesheetProjectTimeLog
+                .AsNoTracking()
+                .Where(log => log.OrganizationId == organizationId
+                              && userIds.Contains(log.UserId)
+                              && log.LogDate >= fromDate.Date
+                              && log.LogDate <= toDate.Date)
+                .GroupBy(log => new { log.UserId, log.ProjectId, log.LogDate })
+                .Select(day => new ReportTimeLogRow
+                {
+                    UserId = day.Key.UserId,
+                    ProjectId = day.Key.ProjectId,
+                    LogDate = day.Key.LogDate,
+                    HoursLogged = day.Sum(log => log.HoursLogged),
+                })
+                .ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<ReportWorkScheduleRow>> GetReportWorkSchedulesAsync(
+        int organizationId,
+        IReadOnlyCollection<int> userIds,
+        CancellationToken cancellationToken = default) =>
+        userIds.Count == 0
+            ? Array.Empty<ReportWorkScheduleRow>()
+            // Lowest SetupID first, so a caller taking the first row per user
+            // gets the same one every time if a user ever has two.
+            : await _db.TimesheetMasterSetup
+                .AsNoTracking()
+                .Where(setup => setup.UserId != null
+                                && userIds.Contains(setup.UserId.Value)
+                                && setup.OrganizationId == organizationId)
+                .OrderBy(setup => setup.SetupId)
+                .Select(setup => new ReportWorkScheduleRow
+                {
+                    UserId = setup.UserId!.Value,
+                    MaxTimeInHrs = setup.MaxTimeInHrs,
+                    StartDay = setup.StartDay,
+                    EndDay = setup.EndDay,
+                    ContractType = setup.ContractType,
+                    CountryId = setup.CountryId,
+                })
+                .ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<ReportLeaveRow>> GetReportLeavesAsync(
+        int organizationId,
+        IReadOnlyCollection<int> userIds,
+        int leaveStatus,
+        DateTime fromDate,
+        DateTime toDate,
+        CancellationToken cancellationToken = default) =>
+        userIds.Count == 0
+            ? Array.Empty<ReportLeaveRow>()
+            : await _db.Timesheet_Leave_User_apply
+                .AsNoTracking()
+                .Where(application => application.OrganizationId == organizationId
+                                      && application.UserId != null
+                                      && userIds.Contains(application.UserId.Value)
+                                      && application.LeaveStatus == leaveStatus
+                                      && application.StartDate != null
+                                      && application.EndDate != null
+                                      && application.StartDate < toDate.Date.AddDays(1)
+                                      && application.EndDate >= fromDate.Date)
+                .Select(application => new ReportLeaveRow
+                {
+                    UserId = application.UserId!.Value,
+                    StartDate = application.StartDate!.Value,
+                    EndDate = application.EndDate!.Value,
+                    NoOfDays = application.NoOfDays,
+                })
+                .ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<ReportBudgetLineRow>> GetReportBudgetLinesAsync(
+        IReadOnlyCollection<int> projectIds,
+        CancellationToken cancellationToken = default) =>
+        projectIds.Count == 0
+            ? Array.Empty<ReportBudgetLineRow>()
+            : await (from line in _db.TimesheetProjectBudget.AsNoTracking()
+                     where line.ProjectId != null && projectIds.Contains(line.ProjectId.Value)
+                     join category in _db.TimesheetProjectCategory.AsNoTracking()
+                         on line.ProjectCategoryId equals (int?)category.CategoryId into categories
+                     from category in categories.DefaultIfEmpty()
+                     orderby line.ProjectId, line.BudgetId
+                     select new ReportBudgetLineRow
+                     {
+                         ProjectId = line.ProjectId!.Value,
+                         CategoryName = category == null ? null : category.CategoryName,
+                         AllocatedHours = line.AllocatedHours ?? 0,
+                         HourlyRate = line.HourlyRate ?? 0,
+                         AllocatedAmount = line.AllocatedAmount ?? 0,
+                     })
+                .ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<ReportProjectMemberRow>> GetReportProjectMembersAsync(
+        IReadOnlyCollection<int> projectIds,
+        CancellationToken cancellationToken = default) =>
+        projectIds.Count == 0
+            ? Array.Empty<ReportProjectMemberRow>()
+            : await _db.Timesheet_Users_Project_setup
+                .AsNoTracking()
+                .Where(setup => setup.ProjectId != null && projectIds.Contains(setup.ProjectId.Value))
+                .OrderBy(setup => setup.TimesheetUserProjectSetupId)
+                .Select(setup => new ReportProjectMemberRow
+                {
+                    ProjectId = setup.ProjectId!.Value,
+                    UserId = setup.UserId,
+                    CostRate = setup.CostRate,
+                    BillRate = setup.BillRate,
+                    MaxLogHoursPerDay = setup.MaxLogHoursPerDay,
+                })
+                .ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<ReportHoursRow>> GetReportMonthlyHoursAsync(
+        int organizationId,
+        IReadOnlyCollection<int> projectIds,
+        DateTime toDate,
+        CancellationToken cancellationToken = default) =>
+        projectIds.Count == 0
+            ? Array.Empty<ReportHoursRow>()
+            : await _db.TimesheetProjectTimeLog
+                .AsNoTracking()
+                .Where(log => log.OrganizationId == organizationId
+                              && projectIds.Contains(log.ProjectId)
+                              && log.LogDate <= toDate.Date)
+                .GroupBy(log => new { log.ProjectId, log.UserId, log.LogDate.Year, log.LogDate.Month })
+                .Select(month => new ReportHoursRow
+                {
+                    ProjectId = month.Key.ProjectId,
+                    UserId = month.Key.UserId,
+                    Year = month.Key.Year,
+                    Month = month.Key.Month,
+                    Hours = month.Sum(log => log.HoursLogged),
+                })
+                .ToListAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<ReportHoursRow>> GetReportHoursAsync(
+        int organizationId,
+        IReadOnlyCollection<int> projectIds,
+        DateTime fromDate,
+        DateTime toDate,
+        CancellationToken cancellationToken = default) =>
+        projectIds.Count == 0
+            ? Array.Empty<ReportHoursRow>()
+            : await _db.TimesheetProjectTimeLog
+                .AsNoTracking()
+                .Where(log => log.OrganizationId == organizationId
+                              && projectIds.Contains(log.ProjectId)
+                              && log.LogDate >= fromDate.Date
+                              && log.LogDate <= toDate.Date)
+                .GroupBy(log => new { log.ProjectId, log.UserId })
+                .Select(total => new ReportHoursRow
+                {
+                    ProjectId = total.Key.ProjectId,
+                    UserId = total.Key.UserId,
+                    Hours = total.Sum(log => log.HoursLogged),
+                })
+                .ToListAsync(cancellationToken);
 }
